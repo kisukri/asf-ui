@@ -422,6 +422,9 @@
       wide: true,
       body: `<div class="form">
         <div id="spn"></div>
+        ${d.renamable ? `<div class="field"><label for="sr">${t('Bot 名称')}</label>
+          <div class="inline"><input id="sr" type="text" maxlength="32" autocomplete="off" value="${esc(botName)}"><button class="btn sm" data-rename>${t('改名')}</button></div>
+          <div class="help">${t('会在 ASF 里直接改名，Bot 会断开几秒。分配、任务和跳过列表都会保留。')}</div></div>` : ''}
         <div class="field"><label>${t('挂时长的游戏')} <span class="muted small" id="sgc"></span></label><div class="chips" id="sg"></div>
           <div class="inline"><input id="sa" type="text" autocomplete="off" placeholder="${t('App ID 或商店链接，可以一次填多个')}"><button class="btn sm" data-add>${t('添加')}</button></div>
           <div class="help" id="sah">${t(TASK_HINT)}</div></div>
@@ -510,6 +513,22 @@
       close(true);
     }
     m.el.addEventListener('click', async (e) => {
+      const rn = e.target.closest('[data-rename]');
+      if (rn) {
+        const name = $('#sr', m.el).value.trim();
+        if (name === botName) return;
+        if (!/^[A-Za-z0-9_-]{1,32}$/.test(name) || name.toLowerCase() === 'asf') { toast(t('字母、数字、下划线或短横线。'), 'error'); return; }
+        if (!await confirmBox(t('改名'), `<p>${t('把 %s 改名为 %s？', `<strong>${esc(botName)}</strong>`, `<strong>${esc(name)}</strong>`)}</p>
+          <p class="muted">${t('会在 ASF 里直接改名，Bot 会断开几秒。分配、任务和跳过列表都会保留。')}</p>`, { confirm: t('改名') })) return;
+        await busy(rn, async () => {
+          try {
+            const r = await api('POST', '/api/bots/rename', { connection_id: connectionId, bot: botName, new_name: name });
+            toast(r.message || t('已改名为 %s。', r.bot), r.message ? 'info' : 'ok', r.message ? 9000 : 4500);
+            m.close(true);
+          } catch (err) { showError(err); }
+        });
+        return;
+      }
       const rm = e.target.closest('[data-rm]');
       if (rm) { games = games.filter((g) => g.app_id !== Number(rm.dataset.rm)); draw(); return; }
       if (!e.target.closest('[data-add]')) return;
@@ -998,7 +1017,6 @@
         <section class="panel"><div class="panel-head"><h2>${t('我的任务')}</h2><div class="btn-row" id="bar"></div></div>
           <div class="tabs" id="tabs"></div><div id="tasks"><div class="boot">${t('正在读取…')}</div></div></section>`;
       this.renderForm(defMin);
-      this.renderNewBotButton();
       this.query = '';
       $('#q', root).addEventListener('input', (e) => { this.query = e.target.value.trim().toLowerCase(); this.renderLists(); });
       root.addEventListener('click', (e) => this.onClick(e));
@@ -1011,12 +1029,18 @@
       await this.refresh();
     },
     async renderNewBotButton() {
+      const slot = $('#newbotbtn', this.root);
+      if (!slot) return;
       try {
         const info = await api('GET', '/api/bots/mine');
         const left = info.quota < 0 ? null : info.quota - info.used;
-        if (!info.hosts.length || (left !== null && left <= 0)) return;
-        $('#newbotbtn', this.root).innerHTML = `<button class="btn sm primary" data-act="newbot">${t('新建 Bot')}${left !== null ? ` · ${left}` : ''}</button>`;
-      } catch (err) { /* no permission */ }
+        let html = '';
+        if (left === null || left > 0) {
+          if (info.hosts.length) html = `<button class="btn sm primary" data-act="newbot">${t('新建 Bot')}${left !== null ? ` · ${left}` : ''}</button>`;
+          else if (left !== null) html = `<span class="muted small">${t('你还有 %d 个新建额度，但管理员还没有开放可以新建 Bot 的 ASF。', left)}</span>`;
+        }
+        if (slot.innerHTML !== html) slot.innerHTML = html;
+      } catch (err) { /* keep what's there */ }
     },
     renderForm(defMin) {
       const p = $('#formp', this.root);
@@ -1116,6 +1140,7 @@
       await this.refresh();
     },
     async refresh() {
+      this.renderNewBotButton();
       let d, np;
       try {
         [d, np] = await Promise.all([api('GET', `/api/playtime/tasks${this.filter ? `?status=${this.filter}` : ''}`), api('GET', '/api/now-playing')]);
@@ -1320,7 +1345,7 @@
   const ACTION_TEXT = {
     login: '登录', logout: '退出登录', register: '注册', change_password: '修改密码', revoke_sessions: '退出其他设备',
     invite_create: '创建邀请码', invite_revoke: '撤销邀请码', bot_assign: '分配 Bot', bot_unassign: '收回 Bot',
-    bot_create: '新建 Bot', bot_input: '提交验证码', bot_delete: '删除 Bot', bot_qr_start: '扫码登录', user_quota: '设置新建额度',
+    bot_create: '新建 Bot', bot_rename: 'Bot 改名', bot_input: '提交验证码', bot_delete: '删除 Bot', bot_qr_start: '扫码登录', user_quota: '设置新建额度',
     connection_user_bots: '设置朋友新建 Bot', user_enable: '启用用户', user_disable: '停用用户', bot_settings: '修改 Bot 设置',
     connection_create: '添加连接', connection_update: '修改连接', connection_test: '测试连接', connection_enable: '启用连接',
     connection_disable: '断开连接', connection_delete: '删除连接', farm_start: '启动挂卡', farm_stop: '停止挂卡',
@@ -1437,25 +1462,29 @@
           <div class="field"><label for="iu">${t('可使用次数')}</label><input id="iu" type="number" min="1" max="100" value="1"><div class="help">${t('1 表示一次性，注册成功后立即失效。')}</div></div>
           <div class="field"><label for="ie">${t('有效期')}</label><select id="ie"><option value="24">${t('%d 天', 1)}</option><option value="72" selected>${t('%d 天', 3)}</option>
             <option value="168">${t('%d 天', 7)}</option><option value="720">${t('%d 天', 30)}</option></select></div>
+          <div class="field"><label for="iq">${t('新建 Bot 额度')}</label><input id="iq" type="number" min="0" max="50" value="0">
+            <div class="help">${t('用这个码注册的人可以自己新建几个 Bot。0 表示不能新建。')}</div></div>
           <div class="field"><label for="in">${t('备注（可选）')}</label><input id="in" type="text" maxlength="100"></div>
         </div><div class="btn-row"><button class="btn primary" type="submit">${t('生成邀请码')}</button>
           <span class="muted small">${t('邀请码只控制网站注册资格，不涉及 ASF 或 Steam 权限。')}</span></div></form></section>
         <section class="panel"><div class="panel-head"><h2>${t('邀请码列表')}</h2></div><div class="table-wrap"><table>
-        <thead><tr><th>${t('邀请码')}</th><th>${t('状态')}</th><th>${t('已用/上限')}</th><th>${t('使用者')}</th><th>${t('过期时间')}</th><th>${t('备注')}</th><th></th></tr></thead><tbody>
+        <thead><tr><th>${t('邀请码')}</th><th>${t('状态')}</th><th>${t('已用/上限')}</th><th>${t('额度')}</th><th>${t('使用者')}</th><th>${t('过期时间')}</th><th>${t('备注')}</th><th></th></tr></thead><tbody>
         ${list.map((i) => `<tr><td class="mono">${esc(i.hint)}</td>
           <td>${badge(i.status === 'active' ? 'ok' : i.status === 'revoked' ? 'err' : 'muted', i.status_text)}</td>
-          <td>${i.uses} / ${i.max_uses}</td><td>${esc(i.used_by.join(sep()) || '—')}</td><td>${fmtDate(i.expires_at)}</td>
-          <td>${esc(i.note || '')}</td><td>${i.status === 'active' ? `<button class="btn sm ghost danger" data-act="revoke" data-id="${i.id}">${t('撤销')}</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="7" class="muted">${t('还没有邀请码。')}</td></tr>`}
+          <td>${i.uses} / ${i.max_uses}</td><td>${i.bot_quota || '—'}</td><td>${esc(i.used_by.join(sep()) || '—')}</td><td>${fmtDate(i.expires_at)}</td>
+          <td>${esc(i.note || '')}</td><td>${i.status === 'active' ? `<button class="btn sm ghost danger" data-act="revoke" data-id="${i.id}">${t('撤销')}</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="8" class="muted">${t('还没有邀请码。')}</td></tr>`}
         </tbody></table></div><p class="muted small">${t('出于安全原因，数据库只保存邀请码的摘要，列表只显示末尾几位。')}</p></section>`;
     },
     async createInvite(btn) {
-      const body = { max_uses: Number($('#iu').value), expires_in_hours: Number($('#ie').value), note: $('#in').value.trim() || null };
+      const body = { max_uses: Number($('#iu').value), expires_in_hours: Number($('#ie').value), bot_quota: Number($('#iq').value || 0), note: $('#in').value.trim() || null };
       await busy(btn, async () => {
         try {
           const r = await api('POST', '/api/admin/invites', body);
           const m = openModal({
             title: t('邀请码已生成'),
-            body: `<p>${t('请现在复制并发给朋友。关闭后无法再次查看完整邀请码。')}</p><div class="secret" id="code">${esc(r.code)}</div>`,
+            body: `<p>${t('请现在复制并发给朋友。关闭后无法再次查看完整邀请码。')}</p><div class="secret" id="code">${esc(r.code)}</div>
+              ${r.bot_quota ? `<p class="muted small">${t('注册后可以新建 %d 个 Bot。', r.bot_quota)}</p>` : ''}
+              ${(r.warnings || []).map((w) => `<div class="note warn">${esc(w)}</div>`).join('')}`,
             actions: [{ label: t('复制'), kind: '', onClick: async () => {
               try { await navigator.clipboard.writeText(r.code); toast(t('已复制。'), 'ok'); } catch (e) { toast(t('无法自动复制，请手动选中复制。'), 'error'); }
             } }, { label: t('我已保存'), kind: 'primary', value: true }],
@@ -1536,7 +1565,11 @@
       if (b.dataset.act === 'quota') {
         const v = Number($(`[data-quota="${id}"]`).value);
         await busy(b, async () => {
-          try { await api('POST', `/api/admin/users/${id}/quota`, { bot_quota: v }); toast(v ? t('已允许新建 %d 个 Bot。', v) : t('已取消新建权限。'), 'ok'); } catch (err) { showError(err); }
+          try {
+            const r = await api('POST', `/api/admin/users/${id}/quota`, { bot_quota: v });
+            const warn = (r.warnings || []).join(' ');
+            toast([v ? t('已允许新建 %d 个 Bot。', v) : t('已取消新建权限。'), warn].join(' ').trim(), warn ? 'info' : 'ok', warn ? 9000 : 4500);
+          } catch (err) { showError(err); }
         });
         await this.show();
         return;
@@ -1595,7 +1628,7 @@
   async function boot() {
     LANG = pickLang();
     try {
-      const r = await fetch('/static/i18n.json?v=10', { credentials: 'same-origin' });
+      const r = await fetch('/static/i18n.json?v=12', { credentials: 'same-origin' });
       if (r.ok) DICT = await r.json();
     } catch (e) { /* falls back to Chinese */ }
     applyLang();

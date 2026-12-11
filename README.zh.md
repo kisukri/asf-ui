@@ -64,7 +64,7 @@ sudo systemctl reload caddy
 1. **添加 ASF**：“ASF 连接” → 地址填 `http://asf:1242`，密码填打开 ASF 网页时输入的密码。
 2. **邀请朋友**：“后台管理 → 邀请码” → 生成后发给朋友注册。
 3. **新建 Bot**：“后台管理 → Bot 分配 → 新建 Bot”，选扫码或账号密码登录，可以直接分配给朋友。
-4. **让朋友自己建 Bot**：“ASF 连接”里点“允许朋友在这里新建 Bot”，再到“后台管理 → 用户”给他设置自建额度。
+4. **让朋友自己建 Bot**：“ASF 连接”里点“允许朋友在这里新建 Bot”，生成邀请码时填上“新建 Bot 额度”（之后也可以在“后台管理 → 用户”里修改）。
    朋友在“游戏时长”页点“新建 Bot”，用手机 Steam App 扫码即可。
 5. **挂时长**：“游戏时长”里填 App ID 或商店链接（可以一次填多个），时长填 0 就一直挂。
 6. **管理 Bot**：“现在在挂”里每个 Bot 的“管理”按钮，可以直接增删挂时长的游戏、设置在线状态（在线 / 离线 / 隐身等）和好友看到的自定义文字。
@@ -78,7 +78,7 @@ sudo systemctl reload caddy
 | 更新 | `git pull && docker compose up -d --build` |
 | 看日志 | `docker compose logs -f` |
 | 重启 | `docker compose restart` |
-| 生成邀请码 | `docker compose exec asf-panel /asf-panel create-invite` |
+| 生成邀请码（1 次、72 小时、额度 1） | `docker compose exec asf-panel /asf-panel create-invite 1 72 1` |
 | 备份数据库 | `docker compose stop && docker compose cp asf-panel:/data ./backup && docker compose start` |
 
 ## 常见问题

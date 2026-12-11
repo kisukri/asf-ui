@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"net/url"
@@ -333,4 +334,117 @@ func deleteBot(u *CurrentUser, cid int64, bot string) {
 	exec(db, "DELETE FROM bots WHERE id = ?", brow.Int("id"))
 	record(db, "bot_delete", "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, bot)})
 	invalidateFarming(cid)
+}
+
+func (c *AsfClient) RenameBot(bot, newName string) {
+	checkBot(bot)
+	checkBot(newName)
+	c.request("POST", "/Api/Bot/"+url.PathEscape(bot)+"/Rename", M{"NewName": newName})
+}
+
+var renamePoll = 1500 * time.Millisecond
+
+func renameTarget(u *CurrentUser, cid int64, bot string) (Row, Row) {
+	crow := loginTarget(u, cid, bot)
+	brow := one(db, "SELECT * FROM bots WHERE connection_id = ? AND name = ? AND present = 1", cid, bot)
+	if brow == nil {
+		panic(notFound("Bot"))
+	}
+	if !canDeleteBot(u, crow, brow) {
+		fail(403, "forbidden", "只有创建这个 Bot 的人或管理员可以改名。")
+	}
+	return crow, brow
+}
+
+// asf moves the bot's files and reloads it under the new name; the db row keeps its id so tasks/assignment stay
+func renameBot(ctx context.Context, u *CurrentUser, cid int64, bot, newName string) M {
+	newName = strings.TrimSpace(newName)
+	if !newBotNameRe.MatchString(newName) || !isSafeBotName(newName) {
+		fail(400, "invalid_bot", "Bot 名称只能用字母、数字、下划线和短横线（1–32 位），且不能叫 ASF。")
+	}
+	if newName == bot {
+		fail(400, "invalid_request", "新名字和现在的一样。")
+	}
+	_, brow := renameTarget(u, cid, bot)
+	if !rateHit(db, "bot_rename", strconv.FormatInt(u.ID, 10), 10, 3600) {
+		fail(429, "rate_limited", "操作过于频繁，请稍后再试。")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	botID := brow.Int("id")
+	unlock := lockBot(ctx, botID)
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	crow, brow := renameTarget(u, cid, bot)
+	if brow.Int("id") != botID {
+		panic(notFound("Bot"))
+	}
+	client := clientFor(crow)
+	client.Ctx = ctx
+	botState(botID)
+	if e := resolvePending(client, crow, brow); e != nil {
+		fail(503, "pending", "上一次保存还没有确认完成，ASF 暂时连不上。请稍后再试。")
+	}
+	if one(db, "SELECT 1 FROM bot_play_state WHERE bot_id = ? AND pending_ops IS NOT NULL", botID) != nil {
+		fail(409, "pending", "上一次保存还没有确认完成，请等它完成后再改名。")
+	}
+	live := client.ListBots()
+	for existing := range live {
+		if strings.EqualFold(existing, newName) {
+			fail(409, "bot_exists", "ASF 中已经有同名的 Bot，请换一个名称。")
+		}
+	}
+	raw, ok := live[bot]
+	if !ok {
+		panic(notFound("Bot"))
+	}
+	wasRunning := summarizeBot(bot, raw)["keep_running"].(bool)
+
+	if e := try(func() { client.RenameBot(bot, newName) }); e != nil {
+		// the answer may have been lost after asf already renamed it
+		var after map[string]map[string]any
+		if e2 := try(func() { after = client.ListBots() }); e2 != nil {
+			panic(e)
+		}
+		if _, gone := after[bot]; gone {
+			panic(e)
+		}
+		if _, there := after[newName]; !there {
+			panic(e)
+		}
+	}
+	db.tx(func(tx Q) {
+		exec(tx, "DELETE FROM bots WHERE connection_id = ? AND name = ? AND present = 0", cid, newName)
+		exec(tx, "UPDATE bots SET name = ?, last_seen_at = ? WHERE id = ?", newName, now(), botID)
+		record(tx, "bot_rename", "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, newName),
+			Detail: M{"from": bot, "to": newName}})
+	})
+
+	loaded := false
+	for i := 0; i < 10 && !loaded; i++ {
+		_ = try(func() {
+			if b, ok := client.GetBots([]string{newName})[newName]; ok {
+				loaded = true
+				if wasRunning && !summarizeBot(newName, b)["keep_running"].(bool) {
+					client.StartBot(newName)
+				}
+			}
+		})
+		if !loaded {
+			time.Sleep(renamePoll)
+		}
+	}
+	unlock()
+	unlock = nil
+	invalidateFarming(cid)
+	sched.syncBot(botID)
+	res := M{"bot": newName, "loaded": loaded}
+	if !loaded {
+		res["message"] = "ASF 已改名，但还没有用新名字加载这个 Bot。如果 ASF 关闭了配置监视，请重启 ASF。"
+	}
+	return res
 }

@@ -64,7 +64,7 @@ Open `https://your-domain` and sign in.
 1. **Add ASF**: "ASF connections" → address `http://asf:1242`, password is the one you use for the ASF web UI.
 2. **Invite friends**: "Admin → Invites" → generate a code and send it.
 3. **Create a bot**: "Admin → Bot assignment → New bot", sign in by QR or password, and assign it to a friend right away.
-4. **Let friends create bots**: press "Let friends create bots here" under "ASF connections", then set their quota in "Admin → Users".
+4. **Let friends create bots**: press "Let friends create bots here" under "ASF connections", and fill in "Bot quota" when you generate the invite (you can change it later in "Admin → Users").
    They press "New bot" on the Playtime page and scan the QR code with the Steam app.
 5. **Idle games**: enter App IDs or store links on the Playtime page (several at once). A duration of 0 means no limit.
 6. **Manage a bot**: the "Manage" button on each bot under "Now idling" lets you add or remove games, set the online status (online, offline, invisible, …) and the text friends see.
@@ -78,7 +78,7 @@ Switch the language at the bottom of the sidebar or in Settings.
 | Update | `git pull && docker compose up -d --build` |
 | Logs | `docker compose logs -f` |
 | Restart | `docker compose restart` |
-| New invite code | `docker compose exec asf-panel /asf-panel create-invite` |
+| New invite code (1 use, 72 h, quota 1) | `docker compose exec asf-panel /asf-panel create-invite 1 72 1` |
 | Back up the database | `docker compose stop && docker compose cp asf-panel:/data ./backup && docker compose start` |
 
 ## FAQ

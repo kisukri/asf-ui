@@ -340,6 +340,10 @@ func processConnection(crow Row, bots []Row, includeDisabled bool) {
 			if c := one(db, "SELECT enabled FROM asf_connections WHERE id = ?", crow.Int("id")); c == nil || (!c.Bool("enabled") && !includeDisabled) {
 				return
 			}
+			// re-read under the lock, it may have been renamed or removed meanwhile
+			if b = one(db, "SELECT * FROM bots WHERE id = ? AND present = 1", b.Int("id")); b == nil {
+				return
+			}
 			if e := resolvePending(client, crow, b); e != nil && isUncertain(e) {
 				connErr = e
 				onUnreachable(b, e)

@@ -64,7 +64,7 @@ sudo systemctl reload caddy
 1. **ASF を追加**：「ASF 接続」→ アドレスは `http://asf:1242`、パスワードは ASF の Web 画面を開くときのもの。
 2. **友人を招待**：「管理者 → 招待コード」で作ったコードを友人に送ります。
 3. **Bot を作成**：「管理者 → Bot の割り当て → Bot を作成」。QR かパスワードでログインし、そのまま友人に割り当てられます。
-4. **友人に Bot を作ってもらう**：「ASF 接続」で「友人の Bot 作成を許可」を押し、「管理者 → ユーザー」で作成枠を設定。
+4. **友人に Bot を作ってもらう**：「ASF 接続」で「友人の Bot 作成を許可」を押し、招待コードを作るときに「Bot 作成枠」を入れておきます（あとから「管理者 → ユーザー」でも変更できます）。
    友人は「プレイ時間」の「Bot を作成」から、スマホの Steam アプリで QR を読み取るだけです。
 5. **プレイ時間**：「プレイ時間」に App ID かストアのリンクを入力（複数可）。時間を 0 にすると無期限です。
 6. **Bot の管理**：「稼働中」の各 Bot の「管理」から、ゲームの追加・削除、オンライン状態（オンライン／オフライン／非表示など）、フレンドに見える表示テキストを設定できます。
@@ -78,7 +78,7 @@ sudo systemctl reload caddy
 | 更新 | `git pull && docker compose up -d --build` |
 | ログを見る | `docker compose logs -f` |
 | 再起動 | `docker compose restart` |
-| 招待コードを作る | `docker compose exec asf-panel /asf-panel create-invite` |
+| 招待コードを作る（1 回・72 時間・Bot 作成枠 1） | `docker compose exec asf-panel /asf-panel create-invite 1 72 1` |
 | データベースのバックアップ | `docker compose stop && docker compose cp asf-panel:/data ./backup && docker compose start` |
 
 ## よくある質問

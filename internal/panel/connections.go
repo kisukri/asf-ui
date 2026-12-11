@@ -182,10 +182,11 @@ func testConnection(u *CurrentUser, row Row) M {
 	t := now()
 	var version string
 	var bots map[string]map[string]any
+	var client *AsfClient
 	if e := try(func() {
-		c := clientFor(row)
-		version = c.Version()
-		bots = c.ListBots()
+		client = clientFor(row)
+		version = client.Version()
+		bots = client.ListBots()
 	}); e != nil {
 		status := e.Code
 		if _, ok := statusText[status]; !ok {
@@ -196,6 +197,20 @@ func testConnection(u *CurrentUser, row Row) M {
 		record(db, "connection_test", "connection", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d", cid), Outcome: status})
 		return connectionDTO(getOwnedConnection(u.ID, cid))
 	}
+
+	var ids []int64
+	for _, r := range all(db, "SELECT id FROM bots WHERE connection_id = ? AND present = 1", cid) {
+		ids = append(ids, r.Int("id"))
+	}
+	ctx, cancel := adminLockCtx()
+	defer cancel()
+	unlock := lockBots(ctx, ids)
+	defer unlock()
+	// a rename may have finished while we waited for the locks
+	if e := try(func() { bots = client.ListBots() }); e != nil {
+		panic(e)
+	}
+
 	var safe []string
 	for n := range bots {
 		if isSafeBotName(n) {
@@ -215,15 +230,6 @@ func testConnection(u *CurrentUser, row Row) M {
 	if version != "" {
 		ver = version
 	}
-
-	var ids []int64
-	for _, r := range all(db, "SELECT id FROM bots WHERE connection_id = ? AND present = 1", cid) {
-		ids = append(ids, r.Int("id"))
-	}
-	ctx, cancel := adminLockCtx()
-	defer cancel()
-	unlock := lockBots(ctx, ids)
-	defer unlock()
 	db.tx(func(tx Q) {
 		seen := map[string]bool{}
 		for _, n := range safe {

@@ -232,7 +232,11 @@ func resolvePending(client *AsfClient, crow, brow Row) *AppError {
 func settingsView(u *CurrentUser, cid int64, bot string, raw map[string]any, lookup bool) M {
 	conf, _ := raw["BotConfig"].(map[string]any)
 	s := summarizeBot(bot, raw)
-	brow := one(db, "SELECT id FROM bots WHERE connection_id = ? AND name = ?", cid, bot)
+	brow := one(db, "SELECT id, created_by FROM bots WHERE connection_id = ? AND name = ?", cid, bot)
+	renamable := false
+	if crow := one(db, "SELECT user_id FROM asf_connections WHERE id = ?", cid); crow != nil && brow != nil {
+		renamable = canDeleteBot(u, crow, brow)
+	}
 	tasks := map[int64]M{}
 	if brow != nil {
 		for _, r := range all(db, taskSelect+" WHERE t.bot_id = ? AND t.status IN ('running','queued')", brow.Int("id")) {
@@ -263,7 +267,7 @@ func settingsView(u *CurrentUser, cid int64, bot string, raw map[string]any, loo
 		"connection_id": cid, "bot": bot, "online": s["online"], "keep_running": s["keep_running"], "games": games,
 		"capacity": idleCapacity(conf), "online_status": confStatus(conf),
 		"custom_idle": confString(conf, "CustomGamePlayedWhileIdle"), "custom_farming": confString(conf, "CustomGamePlayedWhileFarming"),
-		"pending": pending,
+		"pending": pending, "renamable": renamable,
 	}
 }
 

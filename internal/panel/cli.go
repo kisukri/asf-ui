@@ -24,7 +24,8 @@ const usage = `usage: asf-panel <command>
   gen-key                     print a new credential key
   migrate                     apply database migrations
   create-admin <name>         create an admin (asks for a password)
-  create-invite [uses] [hrs]  create an invite code (shown once)
+  create-invite [uses] [hrs] [quota]
+                              create an invite code (shown once), quota = bots the new user may create
   rotate-keys                 re-encrypt stored ASF credentials with the primary key
   healthcheck                 check the local server (used by Docker)`
 
@@ -99,9 +100,16 @@ func Main(args []string, assets fs.FS) (code int) {
 		}
 		createAdmin(args[0])
 	case "create-invite":
-		uses, hours := 1, 72
+		uses, hours, quota := 1, 72, 0
 		if len(args) > 0 {
 			uses, _ = strconv.Atoi(args[0])
+		}
+		if len(args) > 2 {
+			var err error
+			if quota, err = strconv.Atoi(args[2]); err != nil || quota < 0 || quota > 50 {
+				fmt.Fprintln(os.Stderr, "quota must be 0-50")
+				return 2
+			}
 		}
 		if len(args) > 1 {
 			hours, _ = strconv.Atoi(args[1])
@@ -112,9 +120,12 @@ func Main(args []string, assets fs.FS) (code int) {
 		}
 		code := newInviteCode()
 		t := now()
-		exec(db, "INSERT INTO invites (code_hash, code_hint, max_uses, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
-			sha256Hex(code), "…"+code[len(code)-5:], uses, t+int64(hours)*3600, t)
-		fmt.Printf("invite code (shown once): %s\nuses: %d, expires in %d hours\n", code, uses, hours)
+		exec(db, "INSERT INTO invites (code_hash, code_hint, max_uses, expires_at, created_at, bot_quota) VALUES (?, ?, ?, ?, ?, ?)",
+			sha256Hex(code), "…"+code[len(code)-5:], uses, t+int64(hours)*3600, t, quota)
+		fmt.Printf("invite code (shown once): %s\nuses: %d, expires in %d hours, bot quota: %d\n", code, uses, hours, quota)
+		if quota > 0 && !friendBotsOpen() {
+			fmt.Fprintln(os.Stderr, "note: no ASF connection allows friends to create bots yet, so the quota can't be used until you turn that on")
+		}
 	case "rotate-keys":
 		n := 0
 		db.tx(func(tx Q) {

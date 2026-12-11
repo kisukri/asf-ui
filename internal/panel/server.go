@@ -346,6 +346,17 @@ func newRouter(static fs.FS) http.Handler {
 		deleteBot(c.user, in.ConnectionID, in.Bot)
 		return M{"ok": true}
 	})
+	handle(mux, "POST /api/bots/rename", authed, func(c *ctx) any {
+		var in struct {
+			ConnectionID int64  `json:"connection_id"`
+			Bot          string `json:"bot"`
+			NewName      string `json:"new_name"`
+		}
+		c.bind(&in)
+		need(strLen(in.Bot, 1, 64), "bot")
+		need(strLen(in.NewName, 1, 64), "new_name")
+		return renameBot(c.r.Context(), c.user, in.ConnectionID, in.Bot, in.NewName)
+	})
 	handle(mux, "POST /api/bots/qr-start", authed, func(c *ctx) any {
 		var in botIn
 		c.bind(&in)
@@ -449,12 +460,14 @@ func newRouter(static fs.FS) http.Handler {
 			MaxUses int     `json:"max_uses"`
 			Hours   int     `json:"expires_in_hours"`
 			Note    *string `json:"note"`
+			Quota   int     `json:"bot_quota"`
 		}
 		c.bind(&in)
+		need(in.Quota >= 0 && in.Quota <= 50, "bot_quota")
 		need(in.MaxUses >= 1 && in.MaxUses <= 100, "max_uses")
 		need(in.Hours >= 1 && in.Hours <= 24*90, "expires_in_hours")
 		need(in.Note == nil || runeLen(*in.Note) <= 100, "note")
-		return createInvite(c.user, in.MaxUses, in.Hours, in.Note)
+		return createInvite(c.user, in.MaxUses, in.Hours, in.Quota, in.Note)
 	})
 	handle(mux, "POST /api/admin/invites/{id}/revoke", adminOnly, func(c *ctx) any {
 		revokeInvite(c.user, c.pathID("id"))
@@ -480,8 +493,7 @@ func newRouter(static fs.FS) http.Handler {
 			Quota int `json:"bot_quota"`
 		}
 		c.bind(&in)
-		setUserQuota(c.user, c.pathID("id"), in.Quota)
-		return M{"ok": true}
+		return M{"ok": true, "warnings": setUserQuota(c.user, c.pathID("id"), in.Quota)}
 	})
 	handle(mux, "GET /api/admin/health", adminOnly, func(c *ctx) any { return adminHealth() })
 	handle(mux, "GET /api/admin/audit", adminOnly, func(c *ctx) any { return M{"items": adminAudit()} })

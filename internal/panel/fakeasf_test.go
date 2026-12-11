@@ -34,6 +34,7 @@ type fakeASF struct {
 	writeMode         string
 	failGetAfterWrite bool
 	lostEnabled       bool
+	renames           int
 	srv               *httptest.Server
 }
 
@@ -163,6 +164,33 @@ func (f *fakeASF) handle(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(3 * time.Second)
 		}
 		reply(w, 200, true, map[string]bool{name: true})
+	case r.Method == "POST" && strings.HasSuffix(path, "/Rename"):
+		name, _ := url.PathUnescape(strings.TrimSuffix(strings.TrimPrefix(path, "/Api/Bot/"), "/Rename"))
+		var body struct {
+			NewName string `json:"NewName"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		b := f.bots[name]
+		if b == nil || body.NewName == "" || f.bots[body.NewName] != nil || f.writeMode == "reject" {
+			f.mu.Unlock()
+			reply(w, 400, false, nil)
+			return
+		}
+		delete(f.bots, name)
+		b.Connected = false
+		f.bots[body.NewName] = b
+		f.renames++
+		f.mu.Unlock()
+		reply(w, 200, true, true)
+	case r.Method == "POST" && strings.HasSuffix(path, "/Start"):
+		name, _ := url.PathUnescape(strings.TrimSuffix(strings.TrimPrefix(path, "/Api/Bot/"), "/Start"))
+		f.mu.Lock()
+		if b := f.bots[name]; b != nil {
+			b.Connected = true
+		}
+		f.mu.Unlock()
+		reply(w, 200, true, nil)
 	case r.Method == "POST":
 		reply(w, 200, true, nil)
 	default:

@@ -33,17 +33,33 @@ func listInvites() []M {
 		}
 		out = append(out, M{"id": r["id"], "hint": r["code_hint"], "note": r["note"], "max_uses": r["max_uses"], "uses": r["uses"],
 			"expires_at": r["expires_at"], "revoked_at": r["revoked_at"], "created_at": r["created_at"], "creator": r["creator"],
-			"status": key, "status_text": text, "used_by": usedBy})
+			"status": key, "status_text": text, "used_by": usedBy, "bot_quota": r["bot_quota"]})
 	}
 	return out
 }
 
-func createInvite(admin *CurrentUser, maxUses, hours int, note *string) M {
+// quota is useless until some admin asf lets friends create bots
+func friendBotsOpen() bool {
+	return one(db, `SELECT 1 FROM asf_connections c JOIN users o ON o.id = c.user_id
+		WHERE c.allow_user_bots = 1 AND c.enabled = 1 AND o.is_admin = 1 AND o.is_active = 1 LIMIT 1`) != nil
+}
+
+func quotaWarnings(quota int) []string {
+	if quota > 0 && !friendBotsOpen() {
+		return []string{"还没有 ASF 连接允许朋友新建 Bot，这个额度暂时用不上。请在“ASF 连接”里打开“允许朋友在这里新建 Bot”。"}
+	}
+	return []string{}
+}
+
+func createInvite(admin *CurrentUser, maxUses, hours, quota int, note *string) M {
 	if maxUses < 1 || maxUses > 100 {
 		fail(400, "invalid_request", "可使用次数需在 1–100 之间。")
 	}
 	if hours < 1 || hours > 24*90 {
 		fail(400, "invalid_request", "有效期需在 1 小时到 90 天之间。")
+	}
+	if quota < 0 || quota > 50 {
+		fail(400, "invalid_request", "额度需在 0–50 之间。")
 	}
 	var n any
 	if note != nil {
@@ -55,12 +71,12 @@ func createInvite(admin *CurrentUser, maxUses, hours int, note *string) M {
 	t := now()
 	var id int64
 	db.tx(func(tx Q) {
-		id = lastID(exec(tx, "INSERT INTO invites (code_hash, code_hint, note, max_uses, expires_at, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			sha256Hex(code), "…"+code[len(code)-5:], n, maxUses, t+int64(hours)*3600, admin.ID, t))
+		id = lastID(exec(tx, "INSERT INTO invites (code_hash, code_hint, note, max_uses, expires_at, created_by, created_at, bot_quota) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			sha256Hex(code), "…"+code[len(code)-5:], n, maxUses, t+int64(hours)*3600, admin.ID, t, quota))
 		record(tx, "invite_create", "admin", auditOpt{UserID: admin.ID, IP: admin.IP, Target: fmt.Sprintf("invite:%d", id),
-			Detail: M{"max_uses": maxUses, "expires_in_hours": hours}})
+			Detail: M{"max_uses": maxUses, "expires_in_hours": hours, "bot_quota": quota}})
 	})
-	return M{"id": id, "code": code}
+	return M{"id": id, "code": code, "bot_quota": quota, "warnings": quotaWarnings(quota)}
 }
 
 func revokeInvite(admin *CurrentUser, id int64) {
@@ -123,7 +139,7 @@ func setUserActive(admin *CurrentUser, uid int64, active bool) []string {
 	return warnings
 }
 
-func setUserQuota(admin *CurrentUser, uid int64, quota int) {
+func setUserQuota(admin *CurrentUser, uid int64, quota int) []string {
 	if quota < 0 || quota > 50 {
 		fail(400, "invalid_request", "额度需在 0–50 之间。")
 	}
@@ -131,6 +147,7 @@ func setUserQuota(admin *CurrentUser, uid int64, quota int) {
 		panic(notFound("用户"))
 	}
 	record(db, "user_quota", "admin", auditOpt{UserID: admin.ID, IP: admin.IP, Target: fmt.Sprintf("user:%d", uid), Detail: M{"bot_quota": quota}})
+	return quotaWarnings(quota)
 }
 
 func listAssignableBots() M {

@@ -29,7 +29,7 @@ func register(r *http.Request, inviteCode, username, password string) string {
 	if e := try(func() {
 		db.tx(func(tx Q) {
 			t := now()
-			inv := one(tx, "SELECT id FROM invites WHERE code_hash = ?", sha256Hex(code))
+			inv := one(tx, "SELECT id, bot_quota FROM invites WHERE code_hash = ?", sha256Hex(code))
 			if inv == nil {
 				fail(400, "invite_invalid", inviteInvalidMsg)
 			}
@@ -42,8 +42,8 @@ func register(r *http.Request, inviteCode, username, password string) string {
 			if affected(res) != 1 {
 				fail(400, "invite_invalid", inviteInvalidMsg)
 			}
-			uid := lastID(exec(tx, `INSERT INTO users (username, password_hash, is_admin, is_active, invite_id, created_at, password_changed_at)
-				VALUES (?, ?, 0, 1, ?, ?, ?)`, username, pwHash, inv.Int("id"), t, t))
+			uid := lastID(exec(tx, `INSERT INTO users (username, password_hash, is_admin, is_active, invite_id, created_at, password_changed_at, bot_quota)
+				VALUES (?, ?, 0, 1, ?, ?, ?, ?)`, username, pwHash, inv.Int("id"), t, t, inv.Int("bot_quota")))
 			exec(tx, "INSERT INTO invite_uses (invite_id, user_id, used_at) VALUES (?, ?, ?)", inv.Int("id"), uid, t)
 			exec(tx, "INSERT INTO user_prefs (user_id, default_minutes) VALUES (?, 0)", uid)
 			record(tx, "register", "auth", auditOpt{UserID: uid, IP: ip, Detail: M{"invite_id": inv.Int("id")}})
