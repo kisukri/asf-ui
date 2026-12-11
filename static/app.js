@@ -174,8 +174,25 @@
         if (a.onClick) a.onClick(b, close); else close(a.value);
       }
     });
+    const sheet = $('.modal', back);
+    let y0 = null, dy = 0;
+    sheet.addEventListener('touchstart', (e) => {
+      const top = sheet.getBoundingClientRect().top;
+      y0 = window.innerWidth < 700 && (e.target.closest('.modal-head') || e.touches[0].clientY - top < 28) ? e.touches[0].clientY : null;
+      dy = 0;
+    }, { passive: true });
+    sheet.addEventListener('touchmove', (e) => {
+      if (y0 == null) return;
+      dy = Math.max(0, e.touches[0].clientY - y0);
+      sheet.style.transform = dy ? `translateY(${dy}px)` : '';
+    }, { passive: true });
+    sheet.addEventListener('touchend', () => {
+      if (y0 == null) return;
+      y0 = null;
+      if (dy > 110) close(null); else sheet.style.transform = '';
+    });
     const first = $('.modal-foot .primary', back) || $('.modal-foot .btn', back);
-    if (first) first.focus();
+    if (first && window.matchMedia('(pointer: fine)').matches) first.focus();
     return { el: back, body: $('.modal-body', back), close, done };
   }
 
@@ -206,34 +223,78 @@
       <strong>${esc(r.label || r.bot || r.id)}</strong> ${esc(r.message || '')}${r.hint ? ` <span class="muted">${esc(r.hint)}</span>` : ''}</li>`).join('')}</ul>`;
   }
 
-  const NAV = [['', '游戏时长'], ['overview', '总览'], ['farming', '卡牌挂机'], ['connections', 'ASF 连接'], ['settings', '设置']];
+  const svg = (d) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+  const ICONS = {
+    playtime: svg('<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M9.5 2.5h5"/>'),
+    overview: svg('<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>'),
+    farming: svg('<rect x="6" y="3.5" width="12" height="16" rx="2"/><path d="M3.5 7v11a3 3 0 0 0 3 3h9"/><path d="M10 9.5l2 2 3-3.5"/>'),
+    connections: svg('<path d="M9.5 14.5l5-5"/><path d="M11 6.5l1.6-1.6a4 4 0 0 1 5.6 5.6L16.6 12M13 17.5l-1.6 1.6a4 4 0 0 1-5.6-5.6L7.4 12"/>'),
+    settings: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
+    admin: svg('<path d="M12 3l7.5 3v5.5c0 4.5-3.2 8.3-7.5 9.5-4.3-1.2-7.5-5-7.5-9.5V6z"/><path d="M9 12l2 2 4-4"/>'),
+  };
+  const NAV = [['', '游戏时长', '时长', 'playtime'], ['overview', '总览', '总览', 'overview'], ['farming', '卡牌挂机', '挂卡', 'farming'],
+    ['connections', 'ASF 连接', '连接', 'connections'], ['settings', '设置', '设置', 'settings']];
 
   function renderShell(path) {
     const items = NAV.filter(([p]) => p !== 'connections' || S.features.user_connections)
-      .concat(S.me.is_admin ? [['admin', '后台管理']] : []);
+      .concat(S.me.is_admin ? [['admin', '后台管理', '管理员', 'admin']] : []);
+    const link = ([p, full, short, icon]) => `<a href="#/${p}" class="${p === path ? 'active' : ''}"${p === path ? ' aria-current="page"' : ''}>${ICONS[icon]}<span class="l-full">${t(full)}</span><span class="l-short">${t(short)}</span></a>`;
     $('#app').innerHTML = `<div class="layout">
       <aside class="sidebar">
         <a class="brand" href="#/"><span class="mark">ASF</span><span class="word">Panel</span></a>
-        <nav class="nav">${items.map(([p, label]) => `<a href="#/${p}" class="${p === path ? 'active' : ''}">${t(label)}</a>`).join('')}</nav>
+        <nav class="nav" aria-label="${t('导航')}">${items.map(link).join('')}</nav>
         <div class="spacer"></div>
         <div class="userbox">
           <div class="who"><span class="avatar">${esc(S.me.username.slice(0, 1).toUpperCase())}</span>
             <span><span class="name">${esc(S.me.username)}</span>${S.me.is_admin ? `<span class="role">${t('管理员')}</span>` : ''}</span></div>
           ${langSwitch()}
-          <button class="btn ghost sm" id="logout">${t('退出登录')}</button>
+          <button class="btn ghost sm" data-logout>${t('退出登录')}</button>
           ${copyright()}
         </div>
       </aside>
-      <main class="main"><div id="main"></div><footer class="foot">${copyright()}</footer></main></div>`;
-    $('#logout').addEventListener('click', async () => {
-      try { await api('POST', '/api/auth/logout'); } catch (e) { /* ignore */ }
-      S.me = null; S.csrf = null;
-      location.hash = '#/login';
-    });
+      <main class="main"><div id="main"></div><footer class="foot">${copyright()}</footer></main></div>
+      <nav class="tabbar" aria-label="${t('导航')}">${items.map(([p, , short, icon]) => `<a href="#/${p}" class="${p === path ? 'active' : ''}"${p === path ? ' aria-current="page"' : ''}>${ICONS[icon]}<span>${t(short)}</span></a>`).join('')}</nav>`;
     return $('#main');
   }
 
+  async function logout() {
+    try { await api('POST', '/api/auth/logout'); } catch (e) { /* ignore */ }
+    S.me = null; S.csrf = null;
+    location.hash = '#/login';
+  }
+
+  let demoTimer = null;
+  const fmtHours = (n) => Number(n || 0).toLocaleString(locale(), { maximumFractionDigits: 1 });
+  function demoHtml(d) {
+    if (!d || !d.enabled) return '';
+    const p = d.profile;
+    const avatar = p && /^data:image\/(jpeg|png);base64,/.test(p.avatar || '') ? `<img class="demo-avatar" src="${p.avatar}" alt="">` : '<div class="demo-avatar"></div>';
+    if (!p) {
+      return `<section class="demo" aria-live="polite"><div class="demo-top">${avatar}<div class="demo-id"><span class="demo-eyebrow">${t('展示账号')}</span>
+        <span class="demo-name muted">${d.error ? t('暂时连不上 Steam。') : t('正在读取 Steam 资料…')}</span></div></div></section>`;
+    }
+    const states = { in_game: t('挂机中'), online: t('在线'), offline: t('离线') };
+    const time = `<div class="demo-time">${p.state === 'in_game' ? t('挂卡/挂机 正常运行中~') : p.state === 'online' ? t('在线，但现在没在挂机') : t('现在没有在挂机')}</div>`;
+    const games = (p.games || []).length
+      ? `<ul class="demo-games">${p.games.map((g) => `<li><span>${g.link ? `<a href="${esc(g.link)}" target="_blank" rel="noopener noreferrer">${esc(g.name)}</a>` : esc(g.name)}</span>
+          <span class="h">${t('近两周 %s 小时', fmtHours(g.hours_2wk))} · ${t('累计 %s 小时', fmtHours(g.hours_total))}</span></li>`).join('')}</ul>`
+      : (p.public ? '' : `<p class="muted small">${t('这个账号的资料没有公开。')}</p>`);
+    return `<section class="demo" aria-live="polite">
+      <div class="demo-top">${avatar}<div class="demo-id"><span class="demo-eyebrow">${t('展示账号')}</span><span class="demo-name">${esc(p.name)}</span></div>
+        <span class="demo-state ${esc(p.state)}"><span class="dot"></span>${esc(states[p.state] || p.state)}</span></div>
+      ${time}${games}
+      <div class="demo-foot"><span>${d.stale ? t('暂时连不上 Steam，显示的是上次的数据。') : t('来自 Steam 公开资料，每 2 分钟更新')} · ${fmtTime(d.checked_at)}</span>
+        <a href="${esc(d.profile_url)}" target="_blank" rel="noopener noreferrer">${t('在 Steam 查看')}</a></div></section>`;
+  }
+  async function loadDemo(sel) {
+    let d;
+    try { d = await api('GET', '/api/demo'); } catch (e) { return; }
+    const el = $(sel);
+    if (el) el.innerHTML = demoHtml(d);
+  }
+
   async function route() {
+    clearInterval(demoTimer);
     const path = (location.hash || '#/').replace(/^#\/?/, '').split('?')[0];
     const pub = path === 'login' || path === 'register';
     if (!S.me && !pub) { location.hash = '#/login'; return; }
@@ -258,8 +319,12 @@
   const head = (title, lead = '', extra = '') => `<div class="page-head"><div><h1>${title}</h1>${lead ? `<p class="lead">${lead}</p>` : ''}</div>${extra}</div>`;
 
   function authShell(inner) {
+    setTimeout(() => {
+      loadDemo('#demo-slot');
+      demoTimer = setInterval(() => { if (document.visibilityState === 'visible') loadDemo('#demo-slot'); }, 60000);
+    }, 0);
     return `<div class="auth"><div class="auth-top"><span class="brand"><span class="mark">ASF</span><span class="word">Panel</span></span>${langSwitch()}</div>
-      ${inner}<div class="auth-foot">${copyright()}</div></div>`;
+      <div class="auth-body">${inner}<div id="demo-slot"></div></div><div class="auth-foot">${copyright()}</div></div>`;
   }
 
   const Login = {
@@ -333,10 +398,13 @@
       try { [d, np] = await Promise.all([api('GET', '/api/overview'), api('GET', '/api/now-playing')]); } catch (e) {
         this.root.innerHTML = `<div class="note err">${esc(errText(e))}</div>`; return;
       }
-      this.root.innerHTML = this.view(d, np.bots);
+      let demo = null;
+      try { demo = await api('GET', '/api/demo'); } catch (e) { /* optional */ }
+      this.root.innerHTML = this.view(d, np.bots, demo);
     },
-    view(d, playing) {
-      const top = head(t('总览'), t('卡牌挂机和游戏时长一览，每 15 秒自动刷新。'));
+    view(d, playing, demo) {
+      const dh = demoHtml(demo);
+      const top = head(t('总览'), t('卡牌挂机和游戏时长一览，每 15 秒自动刷新。')) + (dh ? `<div class="overview-demo">${dh}</div>` : '');
       if (!d.targets.length) {
         return top + noTargetsHtml(t('先添加你自己运行的 ASF（ArchiSteamFarm）的 IPC 地址。连接成功后，就能在这里管理卡牌挂机和游戏时长。'));
       }
@@ -1362,6 +1430,8 @@
       try { conns = (await api('GET', '/api/targets')).targets.map((x) => ({ id: x.connection_id, name: x.name })); } catch (e) { /* ignore */ }
       const p = S.prefs || { default_minutes: 0, default_connection_id: null };
       root.innerHTML = `${head(t('设置'), t('你的网站账户、登录设备和默认值。'))}
+        <section class="panel"><div class="panel-head"><div><h2>${t('账户')}</h2><div class="muted small">${esc(S.me.username)}${S.me.is_admin ? ` · ${t('管理员')}` : ''}</div></div>
+          <button class="btn sm danger" data-logout>${t('退出登录')}</button></div></section>
         <section class="panel"><div class="panel-head"><h2>${t('界面语言')}</h2></div>${langSwitch()}</section>
         <section class="panel"><div class="panel-head"><h2>${t('默认值')}</h2></div><form class="form" id="pf">
           <div class="form-grid">
@@ -1628,7 +1698,7 @@
   async function boot() {
     LANG = pickLang();
     try {
-      const r = await fetch('/static/i18n.json?v=12', { credentials: 'same-origin' });
+      const r = await fetch('/static/i18n.json?v=13', { credentials: 'same-origin' });
       if (r.ok) DICT = await r.json();
     } catch (e) { /* falls back to Chinese */ }
     applyLang();
@@ -1637,6 +1707,7 @@
     document.addEventListener('click', async (e) => {
       const l = e.target.closest('[data-lang]');
       if (l) { if (l.dataset.lang !== LANG) setLang(l.dataset.lang); return; }
+      if (e.target.closest('[data-logout]')) { logout(); return; }
       const b = e.target.closest('[data-act="idleedit"]');
       if (!b) return;
       if (await openBotSettings(Number(b.dataset.cid), b.dataset.bot) && S.page && S.page.refresh) S.page.refresh();

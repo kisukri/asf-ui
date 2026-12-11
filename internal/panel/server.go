@@ -160,6 +160,7 @@ func newRouter(static fs.FS) http.Handler {
 			"features": M{"user_connections": u.IsAdmin || cfg.AllowUserConnections},
 		}
 	})
+	handle(mux, "GET /api/demo", public, func(c *ctx) any { return demoView() })
 	handle(mux, "POST /api/auth/register", public, func(c *ctx) any {
 		var in struct {
 			InviteCode string `json:"invite_code"`

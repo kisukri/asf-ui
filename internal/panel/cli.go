@@ -189,6 +189,9 @@ func createAdmin(username string) {
 func serve(static fs.FS) int {
 	handler := newRouter(static)
 	sched.Start()
+	demoCtx, stopDemo := context.WithCancel(context.Background())
+	defer stopDemo()
+	runDemo(demoCtx)
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           handler,

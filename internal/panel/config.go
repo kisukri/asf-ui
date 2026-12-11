@@ -29,6 +29,7 @@ type Settings struct {
 	SchedulerInterval     int
 	SchedulerReassert     int
 	SteamNameLookup       bool
+	DemoSteamID           string
 	LogLevel              string
 }
 
@@ -111,6 +112,7 @@ func loadSettings() (*Settings, error) {
 		SchedulerInterval:     intEnv("SCHEDULER_INTERVAL_SECONDS", 30, 10, 300),
 		SchedulerReassert:     intEnv("SCHEDULER_REASSERT_SECONDS", 300, 60, 3600),
 		SteamNameLookup:       boolEnv("STEAM_NAME_LOOKUP", true),
+		DemoSteamID:           env("DEMO_STEAM_ID", ""),
 		LogLevel:              env("LOG_LEVEL", "INFO"),
 		DeniedPorts:           map[int]bool{},
 	}
@@ -147,6 +149,9 @@ func loadSettings() (*Settings, error) {
 			continue
 		}
 		s.AllowPrivateCIDRs = append(s.AllowPrivateCIDRs, p.Masked())
+	}
+	if s.DemoSteamID != "" && !steamID64Re.MatchString(s.DemoSteamID) {
+		errs = append(errs, "DEMO_STEAM_ID must be a 17-digit SteamID64 like 7656119xxxxxxxxxx")
 	}
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("%s", strings.Join(errs, "; "))

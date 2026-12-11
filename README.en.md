@@ -115,6 +115,7 @@ Add to `.env`:
 | `SESSION_ABSOLUTE_HOURS` | `168` | Longest a session can last (hours) |
 | `STEAM_NAME_LOOKUP` | `true` | Look up game names on the Steam store |
 | `LOG_LEVEL` | `INFO` | Log level |
+| `DEMO_STEAM_ID` | empty | A Steam account (SteamID64) shown on the sign-in page and Overview; its idle status is read from the public profile every 2 minutes |
 
 ## Good to know
 

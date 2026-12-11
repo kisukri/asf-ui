@@ -115,6 +115,7 @@ ASF 开启了 Headless（无头模式）时不支持扫码。在 ASF 的 `config
 | `SESSION_ABSOLUTE_HOURS` | `168` | 最长登录时间（小时） |
 | `STEAM_NAME_LOOKUP` | `true` | 从 Steam 商店查询游戏名称 |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
+| `DEMO_STEAM_ID` | 空 | 在登录页和总览展示的 Steam 账号（SteamID64），每 2 分钟从公开资料读取挂机状态 |
 
 ## 注意
 
