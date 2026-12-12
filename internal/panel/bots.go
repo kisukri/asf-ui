@@ -215,8 +215,12 @@ func createBot(u *CurrentUser, cid int64, name, method, login, password string, 
 			exec(db, "INSERT OR REPLACE INTO bot_assignments (bot_id, user_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)", botID, u.ID, u.ID, t)
 		}
 	}
-	if method == "qr" && summary != nil {
-		startQR(client, name)
+	if summary != nil {
+		if method == "qr" {
+			startQR(client, name)
+		} else if s := passwordLogin(client, name); s != nil {
+			summary = s
+		}
 	}
 	record(db, "bot_create", "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, name),
 		Detail: M{"bot": name, "method": method, "loaded": summary != nil}})
@@ -257,6 +261,7 @@ func submitCode(u *CurrentUser, cid int64, bot, kind, code string) string {
 		fail(429, "rate_limited", "提交过于频繁，请稍后再试。")
 	}
 	client := clientFor(crow)
+	stopAndWait(client, bot)
 	client.Input(bot, typ, code)
 	_ = try(func() { client.StartBot(bot) })
 	record(db, "bot_input", "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, bot),
@@ -265,19 +270,93 @@ func submitCode(u *CurrentUser, cid int64, bot, kind, code string) string {
 	return "已提交验证码，ASF 正在重新登录，几秒后刷新即可看到结果。"
 }
 
+var loginPoll = 1500 * time.Millisecond
+
+func botSummary(client *AsfClient, bot string) (s M) {
+	_ = try(func() {
+		if b, ok := client.GetBots([]string{bot})[bot]; ok {
+			s = summarizeBot(bot, b)
+		}
+	})
+	return s
+}
+
+func stopAndWait(client *AsfClient, bot string) {
+	if s := botSummary(client, bot); s == nil || !s["keep_running"].(bool) {
+		return
+	}
+	_ = try(func() { client.StopBot(bot) })
+	for i := 0; i < 6; i++ {
+		if s := botSummary(client, bot); s != nil && !s["keep_running"].(bool) {
+			return
+		}
+		time.Sleep(loginPoll)
+	}
+}
+
+// non-headless asf asks "QR? Y/N" before any password login and gives up without an answer, so say N for them.
+// comes back once the bot is online or has stopped to wait for a code
+func passwordLogin(client *AsfClient, bot string) M {
+	headless := client.Headless() == true
+	start := func() {
+		if !headless {
+			client.Input(bot, inputQrLogin, "N")
+		}
+		_ = try(func() { client.StartBot(bot) })
+	}
+	start()
+	var last M
+	retried := false
+	for i := 0; i < 12; i++ {
+		time.Sleep(loginPoll)
+		s := botSummary(client, bot)
+		if s == nil {
+			continue
+		}
+		last = s
+		if s["online"].(bool) {
+			return s
+		}
+		if s["keep_running"].(bool) {
+			continue
+		}
+		if req := s["required_input"]; !retried && (req == nil || req == "qr_code") {
+			retried = true
+			start()
+			continue
+		}
+		return s
+	}
+	return last
+}
+
+func passwordStart(u *CurrentUser, cid int64, bot string) M {
+	crow := loginTarget(u, cid, bot)
+	if !rateHit(db, "bot_login", strconv.FormatInt(u.ID, 10), 10, 600) {
+		fail(429, "rate_limited", "操作过于频繁，请稍后再试。")
+	}
+	client := clientFor(crow)
+	s := botSummary(client, bot)
+	if s == nil {
+		panic(notFound("Bot"))
+	}
+	if !s["online"].(bool) {
+		stopAndWait(client, bot)
+		if r := passwordLogin(client, bot); r != nil {
+			s = r
+		}
+		record(db, "bot_password_start", "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, bot)})
+		invalidateFarming(cid)
+	}
+	return M{"online": s["online"], "keep_running": s["keep_running"], "required_input": s["required_input"]}
+}
+
 func startQR(client *AsfClient, bot string) {
 	for i := 0; i < 6; i++ {
-		var stopped bool
-		_ = try(func() {
-			if b, ok := client.GetBots([]string{bot})[bot]; ok {
-				s := summarizeBot(bot, b)
-				stopped = !s["keep_running"].(bool) || s["needs_input"].(bool)
-			}
-		})
-		if stopped {
+		if s := botSummary(client, bot); s != nil && (!s["keep_running"].(bool) || s["needs_input"].(bool)) {
 			break
 		}
-		time.Sleep(1500 * time.Millisecond)
+		time.Sleep(loginPoll)
 	}
 	client.Input(bot, inputQrLogin, "Y")
 	_ = try(func() { client.StartBot(bot) })
@@ -285,7 +364,7 @@ func startQR(client *AsfClient, bot string) {
 
 func qrStart(u *CurrentUser, cid int64, bot string) string {
 	crow := loginTarget(u, cid, bot)
-	if !rateHit(db, "bot_input", strconv.FormatInt(u.ID, 10), 10, 600) {
+	if !rateHit(db, "bot_login", strconv.FormatInt(u.ID, 10), 10, 600) {
 		fail(429, "rate_limited", "操作过于频繁，请稍后再试。")
 	}
 	client := clientFor(crow)
@@ -307,7 +386,7 @@ func qrStatus(u *CurrentUser, cid int64, bot string) M {
 		panic(notFound("Bot"))
 	}
 	s := summarizeBot(bot, raw)
-	res := M{"online": s["online"], "needs_input": s["needs_input"], "required_input": s["required_input"], "qr": nil}
+	res := M{"online": s["online"], "keep_running": s["keep_running"], "needs_input": s["needs_input"], "required_input": s["required_input"], "qr": nil}
 	if link, _ := raw["QrChallengeURL"].(string); link != "" {
 		if png, err := qrcode.Encode(link, qrcode.Medium, 280); err == nil {
 			res["qr"] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)

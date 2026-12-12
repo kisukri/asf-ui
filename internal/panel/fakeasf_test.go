@@ -24,6 +24,7 @@ type fakeBot struct {
 	Status     int
 	CustomIdle any
 	CustomFarm any
+	Login      *fakeLogin
 }
 
 type fakeASF struct {
@@ -35,10 +36,51 @@ type fakeASF struct {
 	failGetAfterWrite bool
 	lostEnabled       bool
 	renames           int
+	headless          bool
+	onCreate          func() *fakeBot
 	srv               *httptest.Server
 }
 
 const fakePassword = "fake-ipc-pw"
+
+// what asf does between Start and being logged on
+type fakeLogin struct {
+	guard    int
+	code     string
+	required int
+	inputs   map[int]string
+	mails    int
+	qr       bool
+}
+
+func (f *fakeASF) start(b *fakeBot) {
+	l := b.Login
+	if l == nil {
+		b.Connected = true
+		return
+	}
+	if code := l.inputs[l.guard]; code != "" {
+		delete(l.inputs, l.guard)
+		if b.Connected = code == l.code; !b.Connected {
+			l.required = l.guard
+		}
+		return
+	}
+	if !f.headless {
+		answer := l.inputs[inputQrLogin]
+		delete(l.inputs, inputQrLogin)
+		if answer == "" {
+			l.required = inputQrLogin
+			return
+		}
+		if answer == "Y" {
+			l.qr = true
+			return
+		}
+	}
+	l.required = l.guard
+	l.mails++
+}
 
 // just enough of asf's ipc to poke at the edge cases
 func newFakeASF(t *testing.T) *fakeASF {
@@ -79,9 +121,13 @@ func (f *fakeASF) botJSON(name string, b *fakeBot) map[string]any {
 	if idle == nil {
 		idle = []int64{}
 	}
+	required := 0
+	if b.Login != nil {
+		required = b.Login.required
+	}
 	return map[string]any{
 		"BotName": name, "IsConnectedAndLoggedOn": b.Connected, "KeepRunning": b.Connected, "IsPlayingPossible": true,
-		"RequiredInput": 0,
+		"RequiredInput": required,
 		"BotConfig": map[string]any{"Enabled": true, "FarmingPreferences": 0, "GamesPlayedWhileIdle": idle,
 			"OnlineStatus": b.Status, "CustomGamePlayedWhileIdle": b.CustomIdle, "CustomGamePlayedWhileFarming": b.CustomFarm},
 		"CardsFarmer": map[string]any{"NowFarming": !b.Paused && b.Cards > 0, "Paused": b.Paused,
@@ -97,7 +143,7 @@ func (f *fakeASF) handle(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.EscapedPath()
 	switch {
 	case r.Method == "GET" && path == "/Api/ASF":
-		reply(w, 200, true, map[string]any{"Version": "6.1.0.0", "GlobalConfig": map[string]any{"Headless": false}})
+		reply(w, 200, true, map[string]any{"Version": "6.1.0.0", "GlobalConfig": map[string]any{"Headless": f.headless}})
 	case r.Method == "GET" && strings.HasPrefix(path, "/Api/Bot/"):
 		f.mu.Lock()
 		delay, fail := f.getDelay, f.failGetAfterWrite && f.writes > 0
@@ -134,6 +180,14 @@ func (f *fakeASF) handle(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		mode := f.writeMode
 		b := f.bots[name]
+		if b == nil && f.onCreate != nil {
+			b = f.onCreate()
+			f.bots[name] = b
+			f.start(b)
+			f.mu.Unlock()
+			reply(w, 200, true, map[string]bool{name: true})
+			return
+		}
 		if mode == "reject" || b == nil {
 			f.mu.Unlock()
 			reply(w, 400, false, nil)
@@ -187,7 +241,23 @@ func (f *fakeASF) handle(w http.ResponseWriter, r *http.Request) {
 		name, _ := url.PathUnescape(strings.TrimSuffix(strings.TrimPrefix(path, "/Api/Bot/"), "/Start"))
 		f.mu.Lock()
 		if b := f.bots[name]; b != nil {
-			b.Connected = true
+			f.start(b)
+		}
+		f.mu.Unlock()
+		reply(w, 200, true, nil)
+	case r.Method == "POST" && strings.HasSuffix(path, "/Input"):
+		name, _ := url.PathUnescape(strings.TrimSuffix(strings.TrimPrefix(path, "/Api/Bot/"), "/Input"))
+		var body struct {
+			Type  int
+			Value string
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		if b := f.bots[name]; b != nil && b.Login != nil {
+			b.Login.inputs[body.Type] = body.Value
+			if b.Login.required == body.Type {
+				b.Login.required = 0
+			}
 		}
 		f.mu.Unlock()
 		reply(w, 200, true, nil)

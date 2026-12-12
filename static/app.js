@@ -623,58 +623,116 @@
     return (await m.done) === true;
   }
 
-  async function openCodeDialog(connectionId, botName, requiredInput) {
-    const twoFactor = requiredInput === 'two_factor';
-    const m = openModal({
-      title: t('输入验证码：%s', botName),
-      body: `<div class="form">
-        <div class="field"><label for="ck">${t('验证码类型')}</label><select id="ck">
-          <option value="two_factor" ${twoFactor ? 'selected' : ''}>${t('手机令牌（Steam App 里的 5 位码）')}</option>
-          <option value="steam_guard" ${twoFactor ? '' : 'selected'}>${t('邮箱验证码（Steam 发到邮箱的 5 位码）')}</option></select></div>
-        <div class="field"><label for="cv">${t('验证码')}</label><input id="cv" type="text" maxlength="5" autocomplete="one-time-code" placeholder="${t('5 位字母或数字')}"></div>
-        <p class="muted small">${t('提交后 ASF 会用这个码重新登录。令牌码约 30 秒变一次，请输入最新的。')}</p></div>`,
-      actions: [{ label: t('取消'), value: null }, {
-        label: t('提交'), kind: 'primary', onClick: (btn, close) => busy(btn, async () => {
-          try {
-            const r = await api('POST', '/api/bots/code', { connection_id: connectionId, bot: botName, kind: $('#ck').value, code: $('#cv').value });
-            toast(r.message, 'ok', 6000);
-            close(true);
-          } catch (err) { showError(err); }
-        }),
-      }],
-    });
-    setTimeout(() => { const i = $('#cv'); if (i) i.focus(); }, 0);
-    return m.done;
-  }
+  const CODE_INPUTS = ['steam_guard', 'two_factor', 'device_confirmation'];
 
-  async function openQrDialog(connectionId, botName, start) {
+  async function openLoginDialog(connectionId, botName, { mode = 'password', required = null, started = false } = {}) {
+    const ref = { connection_id: connectionId, bot: botName };
     const m = openModal({
-      title: t('扫码登录：%s', botName),
-      body: `<div id="qrbox" class="center muted">${t('正在生成二维码…')}</div>
-        <p class="muted small">${t('打开手机 Steam App → 右下角“Steam 令牌” → “扫描二维码”。二维码会定期更新，页面会自动刷新。')}</p>`,
-      actions: [{ label: t('关闭'), value: null }],
+      title: t('登录 Steam：%s', botName),
+      body: `<div class="lang login-switch" role="group" aria-label="${t('登录方式')}"><button type="button" data-mode="password">${t('密码和验证码')}</button><button type="button" data-mode="qr">${t('扫码')}</button></div>
+        <div id="lbox" aria-live="polite"></div>`,
+      actions: [{ label: t('关闭'), value: null }, { label: t('提交'), kind: 'primary', onClick: (btn) => submit(btn) }],
     });
-    if (start) {
-      try { await api('POST', '/api/bots/qr-start', { connection_id: connectionId, bot: botName }); } catch (err) {
-        $('#qrbox', m.el).innerHTML = `<div class="note err">${esc(errText(err))}</div>`; return m.done;
-      }
-    }
-    const began = Date.now();
-    const poll = async () => {
-      if (!m.el.isConnected) return;
-      try {
-        const r = await api('GET', `/api/bots/qr?connection_id=${connectionId}&bot=${encodeURIComponent(botName)}`);
-        const box = $('#qrbox', m.el);
-        if (!box) return;
-        if (r.online) { m.close(true); toast(t('「%s」登录成功。', botName), 'ok'); return; }
-        if (r.qr) box.innerHTML = `<img class="qr" src="${r.qr}" alt="QR">`;
-        else if (Date.now() - began > 30000) {
-          box.innerHTML = `<div class="note warn">${t('ASF 没有给出二维码。可能是 ASF 开启了 Headless，或这个账号需要密码 / 验证码登录。可以关闭后改用“输入验证码”。')}</div>`;
-        }
-      } catch (err) { /* retry */ }
-      if (Date.now() - began < 5 * 60000) setTimeout(poll, 3000);
+    const box = $('#lbox', m.el);
+    const submitBtn = $('.modal-foot .primary', m.el);
+    let run = 0; // switching modes makes older polls stop
+    const alive = (id) => id === run && m.el.isConnected;
+    const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+    const status = () => api('GET', `/api/bots/qr?connection_id=${connectionId}&bot=${encodeURIComponent(botName)}`);
+    const loading = (text) => { submitBtn.hidden = true; box.innerHTML = `<div class="loading"><span class="spinner"></span>${text}</div>`; };
+    const problem = (html, retry) => {
+      submitBtn.hidden = true;
+      box.innerHTML = `<div class="note warn">${html}</div>${retry ? `<div class="btn-row"><button class="btn sm" data-again>${t('重试')}</button></div>` : ''}`;
     };
-    setTimeout(poll, 1500);
+    const success = () => { toast(t('「%s」登录成功。', botName), 'ok'); m.close(true); };
+
+    function codeForm(req, error) {
+      const mail = req === 'steam_guard';
+      submitBtn.hidden = false;
+      box.innerHTML = `<form class="form" id="lform">${error ? `<div class="note err">${esc(error)}</div>` : ''}
+        <div class="field"><label for="ck">${t('验证码类型')}</label><select id="ck">
+          <option value="two_factor" ${mail ? '' : 'selected'}>${t('手机令牌（Steam App 里的 5 位码）')}</option>
+          <option value="steam_guard" ${mail ? 'selected' : ''}>${t('邮箱验证码（Steam 发到邮箱的 5 位码）')}</option></select></div>
+        <div class="field"><label for="cv">${t('验证码')}</label><input id="cv" type="text" maxlength="5" autocomplete="one-time-code" autocapitalize="characters" placeholder="${t('5 位字母或数字')}">
+          <div class="help">${mail ? t('验证码已发到这个 Steam 账号的邮箱，没看到的话也看看垃圾邮件。') : t('令牌码约 30 秒变一次，请输入最新的。')}</div></div>
+        <div><button type="button" class="btn sm ghost" data-again>${t('重新开始登录')}</button></div></form>`;
+      $('#lform', box).addEventListener('submit', (e) => { e.preventDefault(); submitBtn.click(); });
+      $('#cv', box).focus();
+    }
+    function afterPassword(r) {
+      if (r.online) success();
+      else if (CODE_INPUTS.includes(r.required_input)) codeForm(r.required_input);
+      else if (r.required_input === 'login' || r.required_input === 'password') problem(t('这个 Bot 没有保存账号密码，请改用扫码登录。'), false);
+      else problem(t('没能登录。可能是密码不对，或 Steam 暂时限制了登录，请过几分钟再试。'), true);
+    }
+    async function password(fresh) {
+      const id = ++run;
+      if (!fresh && CODE_INPUTS.includes(required)) { codeForm(required); return; }
+      loading(t('正在用密码登录 Steam…'));
+      try {
+        const r = await api('POST', '/api/bots/password-start', ref);
+        if (alive(id)) afterPassword(r);
+      } catch (err) { if (alive(id)) problem(esc(errText(err)), true); }
+    }
+    async function submit(btn) {
+      const kind = $('#ck', box).value, code = $('#cv', box).value.trim();
+      if (!/^[A-Za-z0-9]{5}$/.test(code)) { toast(t('验证码应为 5 位字母或数字。'), 'error'); return; }
+      const id = ++run;
+      await busy(btn, async () => {
+        try { await api('POST', '/api/bots/code', { ...ref, kind, code }); } catch (err) { showError(err); return; }
+        loading(t('正在登录，请稍等…'));
+        for (let i = 0; i < 20; i++) {
+          await pause(2000);
+          if (!alive(id)) return;
+          let s;
+          try { s = await status(); } catch (err) { continue; }
+          if (!alive(id)) return;
+          if (s.online) { success(); return; }
+          if (i >= 2 && !s.keep_running) {
+            codeForm(CODE_INPUTS.includes(s.required_input) ? s.required_input : kind, t('没有登录成功，验证码可能不对或已过期，请输入最新的码。'));
+            return;
+          }
+        }
+        problem(t('Steam 还没有回应，可以过一会儿刷新页面看看。'), true);
+      });
+    }
+    async function qr(already) {
+      const id = ++run;
+      loading(t('正在生成二维码…'));
+      if (!already) {
+        try { await api('POST', '/api/bots/qr-start', ref); } catch (err) { if (alive(id)) problem(esc(errText(err)), false); return; }
+      }
+      const began = Date.now();
+      let shown = '';
+      while (alive(id) && Date.now() - began < 5 * 60000) {
+        await pause(shown ? 3000 : 1500);
+        if (!alive(id)) return;
+        let s;
+        try { s = await status(); } catch (err) { continue; }
+        if (!alive(id)) return;
+        if (s.online) { success(); return; }
+        if (s.qr && s.qr !== shown) {
+          shown = s.qr;
+          box.innerHTML = `<img class="qr" src="${s.qr}" alt="QR">
+            <p class="muted small center">${t('打开手机 Steam App → 右下角“Steam 令牌” → “扫描二维码”。二维码会定期更新，页面会自动刷新。')}</p>`;
+        } else if (!shown && Date.now() - began > 30000) {
+          problem(t('ASF 没有给出二维码。可以重试，或改用密码和验证码登录。'), true);
+          return;
+        }
+      }
+      if (alive(id)) problem(t('二维码已过期。'), true);
+    }
+    function show(next, opts = {}) {
+      mode = next;
+      $$('[data-mode]', m.el).forEach((x) => { const on = x.dataset.mode === mode; x.classList.toggle('on', on); x.setAttribute('aria-pressed', on); });
+      if (mode === 'qr') qr(opts.already); else password(opts.fresh);
+    }
+    m.el.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-mode]');
+      if (b) { if (b.dataset.mode !== mode) show(b.dataset.mode, { fresh: true }); return; }
+      if (e.target.closest('[data-again]')) show(mode, { fresh: true });
+    });
+    show(mode, { already: started });
     return m.done;
   }
 
@@ -692,8 +750,8 @@
         <div class="field"><label for="nn">${t('Bot 名称')}</label><input id="nn" type="text" maxlength="32" autocomplete="off" placeholder="mybot">
           <div class="help">${t('字母、数字、下划线或短横线。')}</div></div>
         <div class="field"><label>${t('登录方式')}</label><div class="seg">
-          <label class="check"><input type="radio" name="nm" value="qr"> ${t('扫码（推荐，不用填密码）')}</label>
-          <label class="check"><input type="radio" name="nm" value="password"> ${t('账号密码')}</label></div>
+          <label class="check"><input type="radio" name="nm" value="password" checked> ${t('账号密码')}</label>
+          <label class="check"><input type="radio" name="nm" value="qr"> ${t('扫码（不用填密码）')}</label></div>
           <div class="help" id="nmh"></div></div>
         <div class="field"><label for="nl">${t('Steam 账号名')}</label><input id="nl" type="text" maxlength="64" autocomplete="off">
           <div class="help" id="nlh"></div></div>
@@ -720,7 +778,6 @@
       const qrRadio = $('input[value=qr]', m.el);
       qrRadio.disabled = !qrOk;
       if (!qrOk && qrRadio.checked) $('input[value=password]', m.el).checked = true;
-      if (!$('input[name=nm]:checked', m.el)) $(`input[value=${qrOk ? 'qr' : 'password'}]`, m.el).checked = true;
       const method = $('input[name=nm]:checked', m.el).value;
       $('#nmh', m.el).textContent = qrOk ? '' : t('这个 ASF 开启了 Headless，不支持扫码，只能用账号密码。');
       $('#npf', m.el).hidden = method !== 'password';
@@ -733,10 +790,10 @@
     if (!r.loaded) {
       openModal({ title: t('已写入 ASF'), body: `<div class="note warn">${t('Bot「%s」的配置已写入 ASF，但 ASF 没有自动加载它。可能是 ASF 以 --no-config-watch 启动，请让管理员重启 ASF。', esc(r.bot))}</div>` });
     } else if (r.method === 'qr') {
-      await openQrDialog(r.connection_id, r.bot, false);
+      await openLoginDialog(r.connection_id, r.bot, { mode: 'qr', started: true });
     } else if (r.needs_input) {
-      toast(t('Bot「%s」已创建，Steam 需要验证码。', r.bot), 'ok', 6000);
-      await openCodeDialog(r.connection_id, r.bot, r.required_input);
+      toast(CODE_INPUTS.includes(r.required_input) ? t('Bot「%s」已创建，Steam 需要验证码。', r.bot) : t('Bot「%s」已创建，正在登录。', r.bot), 'ok', 6000);
+      await openLoginDialog(r.connection_id, r.bot, { required: r.required_input });
     } else {
       toast(`${r.online ? t('Bot「%s」已创建并已登录。', r.bot) : t('Bot「%s」已创建，正在登录。', r.bot)} ${(r.warnings || []).join(' ')}`, 'ok', 6000);
     }
@@ -752,8 +809,7 @@
       ['暂停一段时间', '暂停若干分钟，到时 ASF 自动继续挂卡。'],
       ['跳过列表', '列表里的游戏不参与卡牌挂机；不影响游戏时长任务。'],
       ['启动 Bot / 停止 Bot', '让这个 Steam 账号在 ASF 里上线 / 下线。下线后什么都不会挂。'],
-      ['输入验证码', 'Steam 要求邮箱验证码或手机令牌时，在这里填写。'],
-      ['扫码登录', 'Bot 掉线或要重新登录时，用手机 Steam App 扫码（ASF 开启 Headless 时不可用）。'],
+      ['登录 Steam', 'Bot 掉线或要重新登录时用。可以用密码和验证码，也可以随时切换成手机扫码。'],
       ['删除 Bot', '从 ASF 中彻底删除这个 Bot（只有创建者或管理员能删）。'],
       ['挂卡和挂时长的顺序', 'ASF 先挂卡，卡挂完后才挂时长游戏。想先挂时长，点“停止挂卡”。'],
       ['勾选框', '勾选多个 Bot 后，可以一起启动或停止挂卡。'],
@@ -864,8 +920,7 @@
       btns.push(`<button class="btn sm" data-act="skip" data-cid="${conn.id}" data-bot="${esc(b.name)}">${t('跳过列表')}${b.skip.count != null ? ` · ${b.skip.count}` : ''}</button>`);
       if (b.online || b.keep_running) btns.push(`<button class="btn sm" data-act="idleedit" data-cid="${conn.id}" data-bot="${esc(b.name)}">${t('管理挂时长')}</button>`);
       if (b.needs_input || !b.online) {
-        btns.push(`<button class="btn sm${b.needs_input ? ' primary' : ''}" data-act="code" data-key="${k}">${t('输入验证码')}</button>`);
-        btns.push(`<button class="btn sm" data-act="qr" data-key="${k}">${t('扫码登录')}</button>`);
+        btns.push(`<button class="btn sm${b.needs_input ? ' primary' : ''}" data-act="login" data-key="${k}">${t('登录 Steam')}</button>`);
       }
       if (!b.online && !b.keep_running) btns.push(`<button class="btn sm" data-act="bot_start" data-key="${k}">${t('启动 Bot')}</button>`);
       if ((b.online || b.keep_running) && !b.playtime.managed) btns.push(`<button class="btn sm ghost danger" data-act="bot_stop" data-key="${k}">${t('停止 Bot')}</button>`);
@@ -883,7 +938,7 @@
           ${f.time_remaining_seconds != null ? `<dt>${t('预计剩余')}</dt><dd>${fmtDur(f.time_remaining_seconds)} <span class="muted small">${t('（ASF 估算）')}</span></dd>` : ''}
           ${(b.idle_games || []).length ? `<dt>${t('挂时长')}</dt><dd>${b.idle_games.map((g) => gameHtml(g.app_id, g.name)).join(sep())}</dd>` : ''}
           <dt>${t('跳过列表')}</dt><dd>${b.skip.count == null ? `<span class="muted">${t('未读取')}</span>` : `${t('%d 个游戏', b.skip.count)} <span class="muted small">${fmtTime(b.skip.checked_at)}</span>`}</dd>
-        </dl>${b.needs_input ? `<div class="note warn">${t('Steam 需要验证码才能登录，请点下面的“输入验证码”。')}</div>` : ''}${pt}
+        </dl>${b.needs_input ? `<div class="note warn">${t('这个 Bot 需要重新登录，请点下面的“登录 Steam”。')}</div>` : ''}${pt}
         <footer>${btns.join('')}</footer></article>`;
     },
     renderBatch() {
@@ -904,8 +959,7 @@
       if (act === 'batch') { await this.batch(b, b.dataset.op); return; }
       const { conn, bot } = this.find(b.dataset.key);
       if (!bot) return;
-      if (act === 'code') { await openCodeDialog(conn.id, bot.name, bot.required_input); await this.refresh(false, true); return; }
-      if (act === 'qr') { await openQrDialog(conn.id, bot.name, true); await this.refresh(false, true); return; }
+      if (act === 'login') { await openLoginDialog(conn.id, bot.name, { required: bot.required_input }); await this.refresh(false, true); return; }
       if (act === 'delbot') {
         if (!await confirmBox(t('删除 Bot'), `<p>${t('从 ASF 中彻底删除 Bot「%s」？', esc(bot.name))}</p><ul><li>${t('ASF 里它的配置会被删除，Steam 账号会退出 ASF。')}</li>
           <li>${t('它上面进行中的游戏时长任务会停止。')}</li><li>${t('删除后可以重新新建。')}</li></ul>`, { confirm: t('删除'), danger: true })) return;
@@ -949,7 +1003,7 @@
         ok = !!minutes;
       } else if (act === 'bot_start') {
         ok = await confirmBox(t('启动 Bot'), `<p>${t('让 ASF 启动 %s 并登录 Steam？', who)}</p>
-          <p class="muted">${t('如果 Steam 要求验证码，启动后点这个 Bot 的“输入验证码”。')}</p>`, { confirm: t('启动 Bot') });
+          <p class="muted">${t('如果 Steam 要求验证码，启动后点这个 Bot 的“登录 Steam”。')}</p>`, { confirm: t('启动 Bot') });
       } else if (act === 'bot_stop') {
         ok = await confirmBox(t('停止 Bot'), `<p>${t('停止 %s？', who)}</p><p class="muted">${t('该 Steam 账号会从 ASF 登出，挂卡也会停止。')}</p>`,
           { confirm: t('停止 Bot'), danger: true });
@@ -1413,7 +1467,7 @@
   const ACTION_TEXT = {
     login: '登录', logout: '退出登录', register: '注册', change_password: '修改密码', revoke_sessions: '退出其他设备',
     invite_create: '创建邀请码', invite_revoke: '撤销邀请码', bot_assign: '分配 Bot', bot_unassign: '收回 Bot',
-    bot_create: '新建 Bot', bot_rename: 'Bot 改名', bot_input: '提交验证码', bot_delete: '删除 Bot', bot_qr_start: '扫码登录', user_quota: '设置新建额度',
+    bot_create: '新建 Bot', bot_rename: 'Bot 改名', bot_input: '提交验证码', bot_delete: '删除 Bot', bot_qr_start: '扫码登录', bot_password_start: '密码登录', user_quota: '设置新建额度',
     connection_user_bots: '设置朋友新建 Bot', user_enable: '启用用户', user_disable: '停用用户', bot_settings: '修改 Bot 设置',
     connection_create: '添加连接', connection_update: '修改连接', connection_test: '测试连接', connection_enable: '启用连接',
     connection_disable: '断开连接', connection_delete: '删除连接', farm_start: '启动挂卡', farm_stop: '停止挂卡',
@@ -1583,7 +1637,7 @@
             ${users.map((u) => `<option value="${u.id}" ${u.id === b.assigned_user_id ? 'selected' : ''}>${esc(u.username)}${u.is_active ? '' : t('（已停用）')}</option>`).join('')}</select></td>
           <td>${b.active_tasks}</td>
           <td><div class="btn-row"><button class="btn sm primary" data-act="assign" data-id="${b.bot_id}">${t('保存分配')}</button>
-            <button class="btn sm" data-act="admincode" data-cid="${b.connection_id}" data-bot="${esc(b.bot)}">${t('输入验证码')}</button></div></td></tr>`).join('')}
+            <button class="btn sm" data-act="admincode" data-cid="${b.connection_id}" data-bot="${esc(b.bot)}">${t('登录 Steam')}</button></div></td></tr>`).join('')}
         </tbody></table></div>${users.length ? '' : `<p class="muted small">${t('还没有普通用户。先在“邀请码”中邀请朋友注册。')}</p>`}</section>`;
     },
     async newBot() {
@@ -1644,7 +1698,7 @@
         await this.show();
         return;
       }
-      if (b.dataset.act === 'admincode') { await openCodeDialog(Number(b.dataset.cid), b.dataset.bot, null); return; }
+      if (b.dataset.act === 'admincode') { await openLoginDialog(Number(b.dataset.cid), b.dataset.bot); return; }
       if (b.dataset.act === 'assign') {
         const bot = this.botData.bots.find((x) => x.bot_id === id);
         const sel = $(`[data-assign="${id}"]`);
@@ -1698,7 +1752,7 @@
   async function boot() {
     LANG = pickLang();
     try {
-      const r = await fetch('/static/i18n.json?v=13', { credentials: 'same-origin' });
+      const r = await fetch('/static/i18n.json?v=14', { credentials: 'same-origin' });
       if (r.ok) DICT = await r.json();
     } catch (e) { /* falls back to Chinese */ }
     applyLang();

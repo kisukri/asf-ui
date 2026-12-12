@@ -358,6 +358,11 @@ func newRouter(static fs.FS) http.Handler {
 		need(strLen(in.NewName, 1, 64), "new_name")
 		return renameBot(c.r.Context(), c.user, in.ConnectionID, in.Bot, in.NewName)
 	})
+	handle(mux, "POST /api/bots/password-start", authed, func(c *ctx) any {
+		var in botIn
+		c.bind(&in)
+		return passwordStart(c.user, in.ConnectionID, in.Bot)
+	})
 	handle(mux, "POST /api/bots/qr-start", authed, func(c *ctx) any {
 		var in botIn
 		c.bind(&in)
