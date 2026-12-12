@@ -51,6 +51,9 @@ type fakeLogin struct {
 	inputs   map[int]string
 	mails    int
 	qr       bool
+	account  string
+	want     string
+	tries    int
 }
 
 func (f *fakeASF) start(b *fakeBot) {
@@ -77,6 +80,14 @@ func (f *fakeASF) start(b *fakeBot) {
 			l.qr = true
 			return
 		}
+	}
+	l.tries++
+	if l.want != "" && l.account != l.want {
+		l.required = 0
+		if !f.headless {
+			l.required = inputQrLogin
+		}
+		return
 	}
 	l.required = l.guard
 	l.mails++
@@ -197,6 +208,9 @@ func (f *fakeASF) handle(w http.ResponseWriter, r *http.Request) {
 			f.mu.Unlock()
 			time.Sleep(3 * time.Second)
 			return
+		}
+		if pw, ok := body.BotConfig["SteamPassword"].(string); ok && b.Login != nil {
+			b.Login.account = body.BotConfig["SteamLogin"].(string) + ":" + pw
 		}
 		b.Idle = nil
 		if list, ok := body.BotConfig["GamesPlayedWhileIdle"].([]any); ok {

@@ -359,9 +359,15 @@ func newRouter(static fs.FS) http.Handler {
 		return renameBot(c.r.Context(), c.user, in.ConnectionID, in.Bot, in.NewName)
 	})
 	handle(mux, "POST /api/bots/password-start", authed, func(c *ctx) any {
-		var in botIn
+		var in struct {
+			botIn
+			SteamLogin string `json:"steam_login"`
+			Password   string `json:"steam_password"`
+		}
 		c.bind(&in)
-		return passwordStart(c.user, in.ConnectionID, in.Bot)
+		need(runeLen(in.SteamLogin) <= 64, "steam_login")
+		need(runeLen(in.Password) <= 256, "steam_password")
+		return passwordStart(c.r.Context(), c.user, in.ConnectionID, in.Bot, in.SteamLogin, in.Password)
 	})
 	handle(mux, "POST /api/bots/qr-start", authed, func(c *ctx) any {
 		var in botIn

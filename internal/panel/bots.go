@@ -149,12 +149,7 @@ func createBot(u *CurrentUser, cid int64, name, method, login, password string, 
 	}
 	switch method {
 	case "password":
-		if !steamLoginRe.MatchString(login) {
-			fail(400, "invalid_login", "Steam 账号名只能包含字母、数字和下划线。", "这里填登录用的账号名，不是昵称或邮箱。")
-		}
-		if password == "" || runeLen(password) > 256 || ctrlRe.MatchString(password) {
-			fail(400, "invalid_password", "请填写 Steam 密码。")
-		}
+		checkSteamLogin(login, password)
 	case "qr":
 		if login != "" && !steamLoginRe.MatchString(login) {
 			fail(400, "invalid_login", "Steam 账号名只能包含字母、数字和下划线。")
@@ -228,6 +223,7 @@ func createBot(u *CurrentUser, cid int64, name, method, login, password string, 
 	res := M{"bot": name, "bot_id": botID, "connection_id": cid, "method": method, "loaded": summary != nil, "warnings": warnings}
 	if summary != nil {
 		res["online"], res["needs_input"], res["required_input"] = summary["online"], summary["needs_input"], summary["required_input"]
+		res["rejected"] = method == "password" && summary["online"] == false && summary["keep_running"] == false && summary["required_input"] == "qr_code"
 	}
 	return res
 }
@@ -295,43 +291,63 @@ func stopAndWait(client *AsfClient, bot string) {
 }
 
 // non-headless asf asks "QR? Y/N" before any password login and gives up without an answer, so say N for them.
-// comes back once the bot is online or has stopped to wait for a code
+// comes back once the bot is online or has stopped. no second try: if it's asking about QR again, steam said no
 func passwordLogin(client *AsfClient, bot string) M {
-	headless := client.Headless() == true
-	start := func() {
-		if !headless {
-			client.Input(bot, inputQrLogin, "N")
-		}
-		_ = try(func() { client.StartBot(bot) })
+	stopAndWait(client, bot)
+	if client.Headless() != true {
+		client.Input(bot, inputQrLogin, "N")
 	}
-	start()
+	_ = try(func() { client.StartBot(bot) })
 	var last M
-	retried := false
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 24; i++ {
 		time.Sleep(loginPoll)
 		s := botSummary(client, bot)
 		if s == nil {
 			continue
 		}
 		last = s
-		if s["online"].(bool) {
-			return s
+		if s["online"].(bool) || !s["keep_running"].(bool) {
+			break
 		}
-		if s["keep_running"].(bool) {
-			continue
-		}
-		if req := s["required_input"]; !retried && (req == nil || req == "qr_code") {
-			retried = true
-			start()
-			continue
-		}
-		return s
 	}
 	return last
 }
 
-func passwordStart(u *CurrentUser, cid int64, bot string) M {
+func checkSteamLogin(login, password string) {
+	if !steamLoginRe.MatchString(login) {
+		fail(400, "invalid_login", "Steam 账号名只能包含字母、数字和下划线。", "这里填登录用的账号名，不是昵称或邮箱。")
+	}
+	if password == "" || runeLen(password) > 256 || ctrlRe.MatchString(password) {
+		fail(400, "invalid_password", "请填写 Steam 密码。")
+	}
+}
+
+func changeSteamLogin(ctx context.Context, u *CurrentUser, client *AsfClient, cid int64, bot, login, password string) {
+	brow := one(db, "SELECT id FROM bots WHERE connection_id = ? AND name = ? AND present = 1", cid, bot)
+	if brow == nil {
+		panic(notFound("Bot"))
+	}
+	unlock := lockBot(ctx, brow.Int("id"))
+	defer unlock()
+	crow := recheckAccess(u, cid, bot)
+	if !canDeleteBot(u, crow, one(db, "SELECT created_by FROM bots WHERE id = ?", brow.Int("id"))) {
+		fail(403, "forbidden", "只有创建这个 Bot 的人或管理员可以修改它的 Steam 账号。")
+	}
+	raw, ok := client.GetBots([]string{bot})[bot]
+	conf, _ := raw["BotConfig"].(map[string]any)
+	if !ok || conf == nil {
+		fail(502, "asf_error", "读不到这个 Bot 的 ASF 配置。")
+	}
+	client.SetConfig(bot, conf, map[string]any{"SteamLogin": login, "SteamPassword": password, "PasswordFormat": 0})
+}
+
+func passwordStart(ctx context.Context, u *CurrentUser, cid int64, bot, login, password string) M {
 	crow := loginTarget(u, cid, bot)
+	login = strings.TrimSpace(login)
+	change := login != "" || password != ""
+	if change {
+		checkSteamLogin(login, password)
+	}
 	if !rateHit(db, "bot_login", strconv.FormatInt(u.ID, 10), 10, 600) {
 		fail(429, "rate_limited", "操作过于频繁，请稍后再试。")
 	}
@@ -341,14 +357,24 @@ func passwordStart(u *CurrentUser, cid int64, bot string) M {
 		panic(notFound("Bot"))
 	}
 	if !s["online"].(bool) {
-		stopAndWait(client, bot)
+		if change {
+			changeSteamLogin(ctx, u, client, cid, bot, login, password)
+			time.Sleep(3 * loginPoll) // asf drops the bot and loads it again
+			for i := 0; i < 8 && botSummary(client, bot) == nil; i++ {
+				time.Sleep(loginPoll)
+			}
+		}
 		if r := passwordLogin(client, bot); r != nil {
 			s = r
 		}
-		record(db, "bot_password_start", "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, bot)})
+		record(db, "bot_password_start", "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, bot),
+			Detail: M{"changed_login": change}})
 		invalidateFarming(cid)
 	}
-	return M{"online": s["online"], "keep_running": s["keep_running"], "required_input": s["required_input"]}
+	req := s["required_input"]
+	meta := one(db, "SELECT created_by FROM bots WHERE connection_id = ? AND name = ?", cid, bot)
+	return M{"online": s["online"], "keep_running": s["keep_running"], "required_input": req,
+		"rejected": !s["online"].(bool) && !s["keep_running"].(bool) && req == "qr_code", "can_edit": canDeleteBot(u, crow, meta)}
 }
 
 func startQR(client *AsfClient, bot string) {

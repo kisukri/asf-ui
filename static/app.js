@@ -625,7 +625,7 @@
 
   const CODE_INPUTS = ['steam_guard', 'two_factor', 'device_confirmation'];
 
-  async function openLoginDialog(connectionId, botName, { mode = 'password', required = null, started = false } = {}) {
+  async function openLoginDialog(connectionId, botName, { mode = 'password', required = null, started = false, result = null } = {}) {
     const ref = { connection_id: connectionId, bot: botName };
     const m = openModal({
       title: t('登录 Steam：%s', botName),
@@ -659,22 +659,44 @@
       $('#lform', box).addEventListener('submit', (e) => { e.preventDefault(); submitBtn.click(); });
       $('#cv', box).focus();
     }
-    function afterPassword(r) {
+    function accountForm(message, bad, login = '') {
+      submitBtn.hidden = false;
+      box.innerHTML = `<form class="form" id="lform"><div class="note ${bad ? 'err' : 'warn'}">${esc(message)}</div>
+        <div class="field"><label for="al">${t('Steam 账号名')}</label><input id="al" type="text" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" value="${esc(login)}">
+          <div class="help">${t('登录 Steam 用的账号名，不是昵称或邮箱。')}</div></div>
+        <div class="field"><label for="ap">${t('Steam 密码')}</label><input id="ap" type="password" maxlength="256" autocomplete="new-password">
+          <div class="help">${t('会保存在 ASF 的 Bot 配置里（ASF 管理员能看到），本面板不保存。')}</div></div></form>`;
+      $('#lform', box).addEventListener('submit', (e) => { e.preventDefault(); submitBtn.click(); });
+      // without a visible submit button, Enter needs a hand when there are two fields
+      $('#lform', box).addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitBtn.click(); } });
+      $(login ? '#ap' : '#al', box).focus();
+    }
+    function afterPassword(r, login) {
+      const missing = r.required_input === 'login' || r.required_input === 'password';
       if (r.online) success();
       else if (CODE_INPUTS.includes(r.required_input)) codeForm(r.required_input);
-      else if (r.required_input === 'login' || r.required_input === 'password') problem(t('这个 Bot 没有保存账号密码，请改用扫码登录。'), false);
-      else problem(t('没能登录。可能是密码不对，或 Steam 暂时限制了登录，请过几分钟再试。'), true);
+      else if ((missing || r.rejected) && r.can_edit) accountForm(missing ? t('这个 Bot 没有保存账号密码，请填写，或改用扫码登录。') : t('Steam 没有接受这次登录，多半是账号名或密码不对，请重新填写。'), !missing, login);
+      else if (missing) problem(t('这个 Bot 没有保存账号密码，请改用扫码登录。'), false);
+      else if (r.rejected) problem(t('Steam 没有接受这个 Bot 的账号名或密码，请联系管理员修改，或改用扫码登录。'), false);
+      else problem(t('没能登录。Steam 可能暂时限制了登录，请过几分钟再试。'), true);
     }
-    async function password(fresh) {
+    async function password(fresh, account) {
       const id = ++run;
+      if (!fresh && result) { afterPassword(result); return; }
       if (!fresh && CODE_INPUTS.includes(required)) { codeForm(required); return; }
       loading(t('正在用密码登录 Steam…'));
       try {
-        const r = await api('POST', '/api/bots/password-start', ref);
-        if (alive(id)) afterPassword(r);
+        const r = await api('POST', '/api/bots/password-start', { ...ref, ...account });
+        if (alive(id)) afterPassword(r, account && account.steam_login);
       } catch (err) { if (alive(id)) problem(esc(errText(err)), true); }
     }
     async function submit(btn) {
+      if ($('#al', box)) {
+        const account = { steam_login: $('#al', box).value.trim(), steam_password: $('#ap', box).value };
+        if (!account.steam_login || !account.steam_password) { toast(t('请填写 Steam 账号名和密码。'), 'error'); return; }
+        await password(true, account);
+        return;
+      }
       const kind = $('#ck', box).value, code = $('#cv', box).value.trim();
       if (!/^[A-Za-z0-9]{5}$/.test(code)) { toast(t('验证码应为 5 位字母或数字。'), 'error'); return; }
       const id = ++run;
@@ -792,8 +814,8 @@
     } else if (r.method === 'qr') {
       await openLoginDialog(r.connection_id, r.bot, { mode: 'qr', started: true });
     } else if (r.needs_input) {
-      toast(CODE_INPUTS.includes(r.required_input) ? t('Bot「%s」已创建，Steam 需要验证码。', r.bot) : t('Bot「%s」已创建，正在登录。', r.bot), 'ok', 6000);
-      await openLoginDialog(r.connection_id, r.bot, { required: r.required_input });
+      toast(CODE_INPUTS.includes(r.required_input) ? t('Bot「%s」已创建，Steam 需要验证码。', r.bot) : t('Bot「%s」已创建，但还没登录成功。', r.bot), 'ok', 6000);
+      await openLoginDialog(r.connection_id, r.bot, { result: { ...r, can_edit: true } });
     } else {
       toast(`${r.online ? t('Bot「%s」已创建并已登录。', r.bot) : t('Bot「%s」已创建，正在登录。', r.bot)} ${(r.warnings || []).join(' ')}`, 'ok', 6000);
     }
@@ -1752,7 +1774,7 @@
   async function boot() {
     LANG = pickLang();
     try {
-      const r = await fetch('/static/i18n.json?v=14', { credentials: 'same-origin' });
+      const r = await fetch('/static/i18n.json?v=15', { credentials: 'same-origin' });
       if (r.ok) DICT = await r.json();
     } catch (e) { /* falls back to Chinese */ }
     applyLang();

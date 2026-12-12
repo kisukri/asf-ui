@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -21,7 +22,7 @@ func TestPasswordLoginAnswersQRPrompt(t *testing.T) {
 	if l.required != inputQrLogin || l.mails != 0 {
 		t.Fatal("without an answer asf stops at the QR question and no mail goes out")
 	}
-	r := passwordStart(e.admin, cid, "b1")
+	r := passwordStart(context.Background(), e.admin, cid, "b1", "", "")
 	if r["required_input"] != "steam_guard" || l.mails != 1 {
 		t.Fatalf("should get past the question and ask for the mail code: %v, mails %d", r, l.mails)
 	}
@@ -33,7 +34,7 @@ func TestPasswordLoginAnswersQRPrompt(t *testing.T) {
 	if !f.bot("b1").Connected {
 		t.Fatal("the right code logs in")
 	}
-	if r := passwordStart(e.admin, cid, "b1"); r["online"] != true || l.mails != 1 {
+	if r := passwordStart(context.Background(), e.admin, cid, "b1", "", ""); r["online"] != true || l.mails != 1 {
 		t.Fatalf("an online bot is left alone: %v", r)
 	}
 }
@@ -44,7 +45,7 @@ func TestLoginSwitchesBetweenQRAndPassword(t *testing.T) {
 	if !l.qr {
 		t.Fatal("QR login should be running")
 	}
-	if r := passwordStart(e.admin, cid, "b1"); r["required_input"] != "two_factor" {
+	if r := passwordStart(context.Background(), e.admin, cid, "b1", "", ""); r["required_input"] != "two_factor" {
 		t.Fatalf("switching back to the password: %v", r)
 	}
 }
@@ -52,7 +53,7 @@ func TestLoginSwitchesBetweenQRAndPassword(t *testing.T) {
 func TestPasswordLoginHeadless(t *testing.T) {
 	e, f, cid, l := loginEnv(t, inputTwoFactor)
 	f.set(func(f *fakeASF) { f.headless = true })
-	if r := passwordStart(e.admin, cid, "b1"); r["required_input"] != "two_factor" {
+	if r := passwordStart(context.Background(), e.admin, cid, "b1", "", ""); r["required_input"] != "two_factor" {
 		t.Fatalf("headless asks for the code directly: %v", r)
 	}
 	if l.inputs[inputQrLogin] != "" {
@@ -72,7 +73,32 @@ func TestCreateBotWithPasswordReachesCode(t *testing.T) {
 
 func TestOnlyPermittedUsersCanStartLogin(t *testing.T) {
 	e, _, cid, l := loginEnv(t, inputSteamGuard)
-	if try(func() { passwordStart(e.friend, cid, "b1") }) == nil || l.mails != 0 {
+	if try(func() { passwordStart(context.Background(), e.friend, cid, "b1", "", "") }) == nil || l.mails != 0 {
 		t.Fatal("someone else's bot must be off limits")
+	}
+}
+
+func TestRejectedPasswordCanBeReentered(t *testing.T) {
+	e, f, cid, l := loginEnv(t, inputSteamGuard)
+	l.want, l.account = "someone:right-pw", "someone:wrong-pw"
+	r := passwordStart(context.Background(), e.admin, cid, "b1", "", "")
+	if r["rejected"] != true || r["can_edit"] != true {
+		t.Fatalf("a turned down password is reported as such: %v", r)
+	}
+	if l.tries != 1 {
+		t.Fatalf("one click is one attempt, steam counts them: %d", l.tries)
+	}
+	r = passwordStart(context.Background(), e.admin, cid, "b1", "someone", "right-pw")
+	if r["required_input"] != "steam_guard" || l.mails != 1 || f.lostEnabled {
+		t.Fatalf("the new password should reach the code step: %v, mails %d", r, l.mails)
+	}
+
+	bid := botID(t, cid, "b1")
+	assignBot(e.admin, bid, &e.friend.ID)
+	if r := passwordStart(context.Background(), e.friend, cid, "b1", "", ""); r["can_edit"] != false {
+		t.Fatalf("an assignee can log the bot in but not change its account: %v", r)
+	}
+	if err := try(func() { passwordStart(context.Background(), e.friend, cid, "b1", "mine", "my-pw-123") }); err == nil || err.Code != "forbidden" || l.account != "someone:right-pw" {
+		t.Fatalf("account change must be refused: %v %s", err, l.account)
 	}
 }

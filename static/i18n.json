@@ -774,6 +774,7 @@
 "扫码": ["QR コード", "QR code"],
 "扫码（不用填密码）": ["QR コード（パスワード不要）", "QR code (no password)"],
 "密码登录": ["パスワードログイン", "Password sign-in"],
+"Bot「%s」已创建，但还没登录成功。": ["Bot「%s」を作成しましたが、まだログインできていません。", "%s was created but isn't signed in yet."],
 "重试": ["再試行", "Try again"],
 "重新开始登录": ["ログインをやり直す", "Start over"],
 "正在用密码登录 Steam…": ["パスワードで Steam にログイン中…", "Signing in to Steam with the password…"],
@@ -781,12 +782,16 @@
 "验证码已发到这个 Steam 账号的邮箱，没看到的话也看看垃圾邮件。": ["コードをこの Steam アカウントのメールアドレスに送信しました。届かない場合は迷惑メールも確認してください。", "The code was sent to this Steam account's email. Check the spam folder too."],
 "令牌码约 30 秒变一次，请输入最新的。": ["コードは約 30 秒ごとに変わります。最新のものを入力してください。", "The code changes about every 30 seconds, so use the latest one."],
 "这个 Bot 没有保存账号密码，请改用扫码登录。": ["この Bot にはアカウント名とパスワードが保存されていません。QR コードでログインしてください。", "This bot has no saved username and password. Use the QR code instead."],
-"没能登录。可能是密码不对，或 Steam 暂时限制了登录，请过几分钟再试。": ["ログインできませんでした。パスワードが違うか、Steam が一時的にログインを制限している可能性があります。数分後にお試しください。", "Couldn't sign in. The password may be wrong, or Steam is limiting sign-ins for now. Try again in a few minutes."],
 "没有登录成功，验证码可能不对或已过期，请输入最新的码。": ["ログインできませんでした。コードが違うか期限切れの可能性があります。最新のコードを入力してください。", "That didn't work. The code may be wrong or expired; enter the latest one."],
 "Steam 还没有回应，可以过一会儿刷新页面看看。": ["Steam からまだ応答がありません。しばらくしてからページを更新してください。", "Steam hasn't answered yet. Refresh the page in a bit."],
 "ASF 没有给出二维码。可以重试，或改用密码和验证码登录。": ["ASF から QR コードが返ってきません。再試行するか、パスワードとコードでログインしてください。", "ASF didn't return a QR code. Try again, or use the password and code."],
 "二维码已过期。": ["QR コードの有効期限が切れました。", "The QR code has expired."],
 "这个 Bot 需要重新登录，请点下面的“登录 Steam”。": ["この Bot は再ログインが必要です。下の「Steam にログイン」を押してください。", "This bot needs to sign in again. Press \"Sign in to Steam\" below."],
 "如果 Steam 要求验证码，启动后点这个 Bot 的“登录 Steam”。": ["Steam が認証コードを求めたら、この Bot の「Steam にログイン」を押してください。", "If Steam asks for a code, use \"Sign in to Steam\" on this bot."],
-"Bot 掉线或要重新登录时用。可以用密码和验证码，也可以随时切换成手机扫码。": ["Bot が切断されたときや再ログインに使います。パスワードとコードのほか、いつでもスマホの QR コードに切り替えられます。", "For when a bot drops off or has to sign in again. Use the password and code, or switch to the QR code at any time."]
+"Bot 掉线或要重新登录时用。可以用密码和验证码，也可以随时切换成手机扫码。": ["Bot が切断されたときや再ログインに使います。パスワードとコードのほか、いつでもスマホの QR コードに切り替えられます。", "For when a bot drops off or has to sign in again. Use the password and code, or switch to the QR code at any time."],
+"没能登录。Steam 可能暂时限制了登录，请过几分钟再试。": ["ログインできませんでした。Steam が一時的にログインを制限している可能性があります。数分後にお試しください。", "Couldn't sign in. Steam may be limiting sign-ins for now. Try again in a few minutes."],
+"Steam 没有接受这次登录，多半是账号名或密码不对，请重新填写。": ["Steam にログインを拒否されました。アカウント名かパスワードが違う可能性があります。もう一度入力してください。", "Steam turned down the sign-in. The username or password is probably wrong; enter them again."],
+"这个 Bot 没有保存账号密码，请填写，或改用扫码登录。": ["この Bot にはアカウント名とパスワードが保存されていません。入力するか、QR コードでログインしてください。", "This bot has no saved username and password. Enter them, or use the QR code."],
+"Steam 没有接受这个 Bot 的账号名或密码，请联系管理员修改，或改用扫码登录。": ["この Bot のアカウント名かパスワードが Steam に拒否されました。管理者に変更を依頼するか、QR コードでログインしてください。", "Steam turned down this bot's username or password. Ask the admin to change them, or use the QR code."],
+"只有创建这个 Bot 的人或管理员可以修改它的 Steam 账号。": ["Steam アカウントを変更できるのは、この Bot の作成者か管理者だけです。", "Only the bot's creator or an admin can change its Steam account."]
 }
