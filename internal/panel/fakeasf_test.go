@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -38,6 +39,7 @@ type fakeASF struct {
 	renames           int
 	headless          bool
 	onCreate          func() *fakeBot
+	intercept         func(http.ResponseWriter, *http.Request) bool
 	srv               *httptest.Server
 }
 
@@ -149,6 +151,15 @@ func (f *fakeASF) botJSON(name string, b *fakeBot) map[string]any {
 func (f *fakeASF) handle(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Authentication") != fakePassword {
 		reply(w, 401, false, nil)
+		return
+	}
+	// a reply sent before the body is read resets the connection on Windows
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	f.mu.Lock()
+	intercept := f.intercept
+	f.mu.Unlock()
+	if intercept != nil && intercept(w, r) {
 		return
 	}
 	path := r.URL.EscapedPath()

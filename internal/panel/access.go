@@ -1,6 +1,6 @@
 package panel
 
-const sharedName = "管理员提供的 ASF"
+const sharedName displayText = "管理员提供的 ASF"
 
 const visibleSQL = `
 SELECT b.id AS bot_id, b.name AS bot_name, b.connection_id, c.user_id AS owner_id
@@ -32,7 +32,7 @@ func assignedNames(connectionID int64) map[string]string {
 const taskScope = `(t.user_id = ? OR t.connection_id IN (SELECT ac.id FROM asf_connections ac
 	JOIN users ao ON ao.id = ac.user_id WHERE ac.user_id = ? AND ao.is_admin = 1))`
 
-func displayName(crow Row, uid int64) string {
+func displayName(crow Row, uid int64) any {
 	if crow.Int("user_id") == uid {
 		return crow.Str("name")
 	}

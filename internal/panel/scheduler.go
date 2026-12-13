@@ -16,7 +16,9 @@ const unreachableFailAfter = 24 * 3600
 
 type Scheduler struct {
 	holder string
-	stop   chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
+	active sync.RWMutex
 	done   chan struct{}
 }
 
@@ -32,6 +34,22 @@ func (s *Scheduler) acquireLease() bool {
 	res := exec(db, "UPDATE scheduler_state SET holder = ?, lease_until = ? WHERE id = 1 AND (holder = ? OR lease_until < ?)",
 		s.holder, t+int64(cfg.SchedulerInterval)*3, s.holder, t)
 	return affected(res) == 1
+}
+
+// Renew only a live lease owned by this instance. Losing ownership cancels
+// outstanding ASF requests and bot lock waits for this run.
+func (s *Scheduler) renewLease(ctx context.Context) bool {
+	t := now()
+	res, err := db.ExecContext(ctx, `UPDATE scheduler_state SET lease_until = ?
+		WHERE id = 1 AND holder = ? AND lease_until >= ?`, t+int64(cfg.SchedulerInterval)*3, s.holder, t)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("scheduler lease renewal failed", "error", err)
+		}
+		return false
+	}
+	n, err := res.RowsAffected()
+	return err == nil && n == 1
 }
 
 func botState(botID int64) Row {
@@ -318,25 +336,34 @@ func processBot(client *AsfClient, bot Row, raw map[string]any) {
 	invalidateFarming(bot.Int("connection_id"))
 }
 
-func processConnection(crow Row, bots []Row, includeDisabled bool) {
+func processConnection(ctx context.Context, crow Row, bots []Row, includeDisabled bool) {
 	var client *AsfClient
 	var connErr *AppError
-	if e := try(func() { client = clientFor(crow) }); e != nil {
+	if e := try(func() {
+		client = clientFor(crow)
+		client.Ctx = ctx
+	}); e != nil {
 		connErr = e
 	}
 	for _, b := range bots {
+		if ctx.Err() != nil {
+			return
+		}
 		if connErr != nil {
 			onUnreachable(b, connErr)
 			continue
 		}
 		func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			lockCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancel()
 			var unlock func()
-			if try(func() { unlock = lockBot(ctx, b.Int("id")) }) != nil {
+			if try(func() { unlock = lockBot(lockCtx, b.Int("id")) }) != nil {
 				return
 			}
 			defer unlock()
+			if ctx.Err() != nil {
+				return
+			}
 			if c := one(db, "SELECT enabled FROM asf_connections WHERE id = ?", crow.Int("id")); c == nil || (!c.Bool("enabled") && !includeDisabled) {
 				return
 			}
@@ -345,20 +372,32 @@ func processConnection(crow Row, bots []Row, includeDisabled bool) {
 				return
 			}
 			if e := resolvePending(client, crow, b); e != nil && isUncertain(e) {
+				if ctx.Err() != nil {
+					return
+				}
 				connErr = e
 				onUnreachable(b, e)
 				return
 			}
 			var raw map[string]any
 			if e := try(func() { raw = client.GetBots([]string{b.Str("name")})[b.Str("name")] }); e != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				connErr = e
 				onUnreachable(b, e)
+				return
+			}
+			if ctx.Err() != nil {
 				return
 			}
 			if e := try(func() { processBot(client, b, raw) }); e != nil {
 				slog.Warn("bot sync failed", "bot_id", b.Int("id"), "code", e.Code)
 			}
 		}()
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	if connErr != nil {
 		code := connErr.Code
@@ -392,13 +431,64 @@ func botsNeedingWork(botIDs []int64) map[int64][]Row {
 
 const maxParallelConnections = 4
 
-func (s *Scheduler) run(botIDs []int64, includeDisabled bool) {
+func (s *Scheduler) run(botIDs []int64, includeDisabled bool) bool {
+	s.active.RLock()
+	defer s.active.RUnlock()
+	parent := s.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil || !s.acquireLease() {
+		return false
+	}
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Duration(cfg.SchedulerInterval) * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if !s.renewLease(ctx) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	s.runConnections(ctx, botIDs, includeDisabled)
+	return ctx.Err() == nil
+}
+
+func (s *Scheduler) runConnections(ctx context.Context, botIDs []int64, includeDisabled bool) {
 	if botIDs != nil && len(botIDs) == 0 {
 		return
 	}
 	var wg sync.WaitGroup
+	defer wg.Wait()
 	sem := make(chan struct{}, maxParallelConnections)
-	for cid, bots := range botsNeedingWork(botIDs) {
+	grouped := botsNeedingWork(botIDs)
+	due := make(map[int64]bool)
+	if botIDs == nil {
+		for _, row := range all(db, "SELECT DISTINCT connection_id FROM bot_creations WHERE check_after <= ?", now()) {
+			cid := row.Int("connection_id")
+			due[cid] = true
+			if _, exists := grouped[cid]; !exists {
+				grouped[cid] = nil
+			}
+		}
+	}
+	for cid, bots := range grouped {
+		if ctx.Err() != nil {
+			return
+		}
 		crow := one(db, "SELECT * FROM asf_connections WHERE id = ?", cid)
 		if crow == nil {
 			continue
@@ -410,8 +500,12 @@ func (s *Scheduler) run(botIDs []int64, includeDisabled bool) {
 				updated_at = ? WHERE connection_id = ? AND status IN ('running','queued')`, t, t, cid)
 			continue
 		}
+		select {
+		case <-ctx.Done():
+			return
+		case sem <- struct{}{}:
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(crow Row, bots []Row) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -420,31 +514,39 @@ func (s *Scheduler) run(botIDs []int64, includeDisabled bool) {
 					slog.Error("connection sync failed", "connection_id", crow.Int("id"), "error", fmt.Sprint(r))
 				}
 			}()
-			processConnection(crow, bots, includeDisabled)
+			if due[cid] {
+				if e := try(func() { reconcileCreations(ctx, crow) }); e != nil {
+					slog.Warn("bot creation check failed", "connection_id", cid, "code", e.Code)
+				}
+			}
+			if len(bots) > 0 {
+				processConnection(ctx, crow, bots, includeDisabled)
+			}
 		}(crow, bots)
 	}
-	wg.Wait()
 }
 
 func (s *Scheduler) tick() {
 	started := time.Now()
-	if !s.acquireLease() {
-		return
-	}
+	completed := false
 	var errText any
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("tick failed", "error", fmt.Sprint(r))
 				errText = truncate(fmt.Sprint(r), 200)
+				completed = true
 			}
 		}()
-		s.run(nil, false)
+		completed = s.run(nil, false)
 	}()
+	if !completed {
+		return
+	}
 	exec(db, "DELETE FROM rate_limits WHERE window_start < ?", now()-86400)
 	exec(db, "DELETE FROM sessions WHERE expires_at < ?", now())
-	exec(db, "UPDATE scheduler_state SET last_tick_at = ?, last_tick_ms = ?, last_error = ?, ticks = ticks + 1 WHERE id = 1",
-		now(), time.Since(started).Milliseconds(), errText)
+	exec(db, "UPDATE scheduler_state SET last_tick_at = ?, last_tick_ms = ?, last_error = ?, ticks = ticks + 1 WHERE id = 1 AND holder = ?",
+		now(), time.Since(started).Milliseconds(), errText, s.holder)
 }
 
 func (s *Scheduler) syncBot(botID int64) {
@@ -453,9 +555,6 @@ func (s *Scheduler) syncBot(botID int64) {
 			slog.Error("sync now failed", "bot_id", botID, "error", fmt.Sprint(r))
 		}
 	}()
-	if !s.acquireLease() {
-		return
-	}
 	s.run([]int64{botID}, false)
 }
 
@@ -490,7 +589,8 @@ func (s *Scheduler) releaseConnection(cid int64) []string {
 
 func (s *Scheduler) Start() {
 	s.holder = newHolder()
-	s.stop, s.done = make(chan struct{}), make(chan struct{})
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.done = make(chan struct{})
 	go func() {
 		defer close(s.done)
 		ticker := time.NewTicker(time.Duration(cfg.SchedulerInterval) * time.Second)
@@ -505,7 +605,7 @@ func (s *Scheduler) Start() {
 				s.tick()
 			}()
 			select {
-			case <-s.stop:
+			case <-s.ctx.Done():
 				return
 			case <-ticker.C:
 			}
@@ -515,13 +615,12 @@ func (s *Scheduler) Start() {
 }
 
 func (s *Scheduler) Stop() {
-	if s.stop == nil {
+	if s.cancel == nil {
 		return
 	}
-	close(s.stop)
-	select {
-	case <-s.done:
-	case <-time.After(10 * time.Second):
-	}
+	s.cancel()
+	<-s.done
+	s.active.Lock()
+	defer s.active.Unlock()
 	exec(db, "UPDATE scheduler_state SET lease_until = 0 WHERE id = 1 AND holder = ?", s.holder)
 }

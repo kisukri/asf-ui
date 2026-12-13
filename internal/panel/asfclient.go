@@ -158,9 +158,19 @@ func (c *AsfClient) Headless() any {
 	return nil
 }
 
+// Some ASF actions report individual bot results inside a successful envelope.
+func checkBotResult(bot string, result any) {
+	if byName, ok := result.(map[string]any); ok {
+		result = byName[bot]
+	}
+	if ok, isBool := result.(bool); isBool && !ok {
+		panic(asfErr("asf_error", "ASF 返回了错误。"))
+	}
+}
+
 func (c *AsfClient) DeleteBot(bot string) {
 	checkBot(bot)
-	c.request("DELETE", "/Api/Bot/"+url.PathEscape(bot), nil)
+	checkBotResult(bot, c.request("DELETE", "/Api/Bot/"+url.PathEscape(bot), nil))
 }
 
 func (c *AsfClient) Version() string {
@@ -178,9 +188,11 @@ func botsMap(res any) map[string]map[string]any {
 	}
 	out := map[string]map[string]any{}
 	for k, v := range m {
-		if b, ok := v.(map[string]any); ok {
-			out[k] = b
+		b, ok := v.(map[string]any)
+		if !ok {
+			panic(asfErr("bad_response", "ASF 返回的 Bot 数据格式无法识别。"))
 		}
+		out[k] = b
 	}
 	return out
 }
@@ -211,7 +223,7 @@ func checkBot(bot string) {
 func (c *AsfClient) PauseFarming(bot string, permanent bool, resumeInSeconds int) {
 	checkBot(bot)
 	resumeInSeconds = max(0, min(resumeInSeconds, 65535))
-	c.request("POST", "/Api/Bot/"+url.PathEscape(bot)+"/Pause", M{"Permanent": permanent, "ResumeInSeconds": resumeInSeconds})
+	checkBotResult(bot, c.request("POST", "/Api/Bot/"+url.PathEscape(bot)+"/Pause", M{"Permanent": permanent, "ResumeInSeconds": resumeInSeconds}))
 }
 
 func (c *AsfClient) botAction(bot, action string) {

@@ -92,7 +92,9 @@ func listUsers() []M {
 	for _, r := range all(db, `SELECT u.id, u.username, u.is_admin, u.is_active, u.created_at, u.last_login_at,
 		(SELECT COUNT(*) FROM asf_connections c WHERE c.user_id = u.id) AS connections,
 		(SELECT COUNT(*) FROM bot_assignments ba WHERE ba.user_id = u.id) AS assigned_bots,
-		u.bot_quota, (SELECT COUNT(*) FROM bots b WHERE b.created_by = u.id AND b.present = 1) AS created_bots,
+		u.bot_quota, (SELECT COUNT(*) FROM bots b WHERE b.created_by = u.id AND b.present = 1)
+			+ (SELECT COUNT(*) FROM bot_creations bc JOIN asf_connections c ON c.id = bc.connection_id
+				WHERE bc.creator_id = u.id AND c.enabled = 1) AS created_bots,
 		(SELECT COUNT(*) FROM playtime_tasks t WHERE t.user_id = u.id AND t.status IN ('running','queued')) AS active_tasks
 		FROM users u ORDER BY u.id`) {
 		out = append(out, M(r))

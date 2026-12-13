@@ -33,12 +33,14 @@ var requestKeyRe = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
 
 const taskSelect = `
 SELECT t.*, b.name AS bot_name, c.name AS connection_name, c.user_id AS connection_owner, tu.username AS task_owner,
-       s.managed, s.confirmed, s.last_online, s.last_playing_possible, s.last_error AS state_error, s.wait_reason
+       s.managed, s.confirmed, s.last_online, s.last_playing_possible, s.last_error AS state_error, s.wait_reason,
+       COALESCE(t.app_name, n.name) AS known_name
 FROM playtime_tasks t
 JOIN bots b ON b.id = t.bot_id
 JOIN asf_connections c ON c.id = t.connection_id
 JOIN users tu ON tu.id = t.user_id
-LEFT JOIN bot_play_state s ON s.bot_id = t.bot_id`
+LEFT JOIN bot_play_state s ON s.bot_id = t.bot_id
+LEFT JOIN app_names n ON n.app_id = t.app_id`
 
 func taskTiming(r Row) (string, string) {
 	switch {
@@ -73,7 +75,7 @@ func taskDTO(r Row, viewer int64) M {
 	if errMsg == nil && r.Str("status") == "running" {
 		errMsg = r["state_error"]
 	}
-	connName := r.Str("connection_name")
+	var connName any = r.Str("connection_name")
 	if r.Int("connection_owner") != viewer {
 		connName = sharedName
 	}
@@ -91,7 +93,7 @@ func taskDTO(r Row, viewer int64) M {
 		"owner": owner,
 		"id":    r.Int("id"), "type": "playtime",
 		"connection": M{"id": r.Int("connection_id"), "name": connName},
-		"bot":        r.Str("bot_name"), "app_id": r.Int("app_id"), "app_name": r["app_name"],
+		"bot":        r.Str("bot_name"), "app_id": r.Int("app_id"), "app_name": r["known_name"],
 		"target_seconds": int64(target), "unlimited": unlimited, "elapsed_seconds": int64(elapsed),
 		"remaining_seconds": remaining, "progress": progress,
 		"status": r.Str("status"), "status_text": taskStatusText[r.Str("status")],
@@ -110,14 +112,25 @@ func getTask(uid, id int64) M {
 	return taskDTO(r, uid)
 }
 
-func listTasks(uid int64, status string, limit int) []M {
+// who narrows an admin's list to their own tasks or their friends'
+func tasksOf(who string, uid int64) (string, []any) {
+	switch who {
+	case "mine":
+		return "t.user_id = ?", []any{uid}
+	case "others":
+		return taskScope + " AND t.user_id != ?", []any{uid, uid, uid}
+	}
+	return taskScope, []any{uid, uid}
+}
+
+func listTasks(uid int64, status string, limit int, who string) []M {
 	if status != "" {
 		if _, ok := taskStatusText[status]; !ok {
 			fail(400, "invalid_status", "未知的任务状态筛选。")
 		}
 	}
-	q := taskSelect + " WHERE " + taskScope
-	args := []any{uid, uid}
+	where, args := tasksOf(who, uid)
+	q := taskSelect + " WHERE " + where
 	if status != "" {
 		q += " AND t.status = ?"
 		args = append(args, status)
@@ -131,12 +144,13 @@ func listTasks(uid int64, status string, limit int) []M {
 	return out
 }
 
-func taskCounts(uid int64) M {
+func taskCounts(uid int64, who string) M {
 	out := M{}
 	for k := range taskStatusText {
 		out[k] = int64(0)
 	}
-	for _, r := range all(db, "SELECT t.status, COUNT(*) AS n FROM playtime_tasks t WHERE "+taskScope+" GROUP BY t.status", uid, uid) {
+	where, args := tasksOf(who, uid)
+	for _, r := range all(db, "SELECT t.status, COUNT(*) AS n FROM playtime_tasks t WHERE "+where+" GROUP BY t.status", args...) {
 		out[r.Str("status")] = r.Int("n")
 	}
 	return out
@@ -250,6 +264,7 @@ func createTasks(ctx context.Context, u *CurrentUser, cid int64, bot string, gam
 	n := cleanNote(note)
 	names := gameNames(ids)
 	var created []int64
+	var pauseResult M
 	skipped := []int64{}
 	if ctx == nil {
 		ctx = context.Background()
@@ -282,25 +297,47 @@ func createTasks(ctx context.Context, u *CurrentUser, cid int64, bot string, gam
 					Detail: M{"bot": brow.Str("name"), "app_id": id, "target_seconds": target, "status": status}})
 			}
 		})
+		if pauseFarming && len(created) > 0 {
+			pauseResult = pauseForTasks(u, crow, bot)
+		}
 	}()
 	if len(created) == 0 {
 		fail(409, "duplicate_task", "这些游戏在这个 Bot 上都已经有进行中的任务了。")
-	}
-	if pauseFarming {
-		_ = try(func() {
-			if live, ok := liveStatus(crow, true)[brow.Str("name")]; ok && !live["farming"].(M)["paused"].(bool) {
-				clientFor(crow).PauseFarming(brow.Str("name"), true, 0)
-			}
-		})
-		record(db, "farm_stop", "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, brow.Str("name"))})
-		invalidateFarming(cid)
 	}
 	sched.syncBot(brow.Int("id"))
 	tasks := []M{}
 	for _, id := range created {
 		tasks = append(tasks, getTask(u.ID, id))
 	}
-	return M{"tasks": tasks, "skipped": skipped}
+	res := M{"tasks": tasks, "skipped": skipped}
+	if pauseResult != nil {
+		res["pause_farming"] = pauseResult
+	}
+	return res
+}
+
+// The tasks are already committed. Report a failed pause separately so callers
+// can retry just the farming action.
+func pauseForTasks(u *CurrentUser, crow Row, bot string) M {
+	cid := crow.Int("id")
+	defer invalidateFarming(cid)
+	e := try(func() {
+		live, ok := liveStatus(crow, true)[bot]
+		if !ok {
+			fail(404, "bot_missing", "ASF 中找不到这个 Bot。", "请在“ASF 连接”中重新测试以刷新 Bot 列表。")
+		}
+		if !live["farming"].(M)["paused"].(bool) {
+			clientFor(crow).PauseFarming(bot, true, 0)
+		}
+	})
+	audit := auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, bot)}
+	result := M{"ok": e == nil}
+	if e != nil {
+		audit.Outcome = e.Code
+		result["error"] = e.toMap()
+	}
+	record(db, "farm_stop", "farming", audit)
+	return result
 }
 
 func stopTasks(u *CurrentUser, ids []int64) []M {

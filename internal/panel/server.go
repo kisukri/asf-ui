@@ -101,6 +101,10 @@ func handle(mux *http.ServeMux, pattern string, level int, fn func(c *ctx) any) 
 		}
 		res := fn(c)
 		drain(r)
+		if b, ok := res.(*blob); ok {
+			b.write(w)
+			return
+		}
 		writeJSON(w, 200, localize(requestLang(r), res))
 	})
 }
@@ -218,8 +222,8 @@ func newRouter(static fs.FS) http.Handler {
 	handle(mux, "GET /api/account/activity", authed, func(c *ctx) any { return M{"items": activity(c.user)} })
 
 	handle(mux, "GET /api/overview", authed, func(c *ctx) any {
-		return M{"targets": targets(c.user.ID), "task_counts": taskCounts(c.user.ID),
-			"tasks": listTasks(c.user.ID, "", 50), "farming": farmingOverview(c.user, false)}
+		return M{"targets": targets(c.user.ID), "task_counts": taskCounts(c.user.ID, ""),
+			"tasks": listTasks(c.user.ID, "", 1000, ""), "farming": farmingOverview(c.user, false)}
 	})
 	handle(mux, "GET /api/targets", authed, func(c *ctx) any { return M{"targets": targets(c.user.ID)} })
 	handle(mux, "GET /api/connections", authed, func(c *ctx) any { return M{"connections": listConnections(c.user.ID)} })
@@ -428,8 +432,13 @@ func newRouter(static fs.FS) http.Handler {
 		need(in.Note == nil || runeLen(*in.Note) <= 200, "note")
 	}
 	handle(mux, "GET /api/playtime/tasks", authed, func(c *ctx) any {
-		return M{"tasks": listTasks(c.user.ID, c.r.URL.Query().Get("status"), 200), "counts": taskCounts(c.user.ID),
+		q := c.r.URL.Query()
+		out := M{"tasks": listTasks(c.user.ID, q.Get("status"), 500, q.Get("who")), "counts": taskCounts(c.user.ID, q.Get("who")),
 			"max_per_bot": maxPlayGames}
+		if c.user.IsAdmin {
+			out["others"] = taskCounts(c.user.ID, "others")
+		}
+		return out
 	})
 	handle(mux, "POST /api/playtime/preview", authed, func(c *ctx) any {
 		var in taskIn
@@ -451,6 +460,15 @@ func newRouter(static fs.FS) http.Handler {
 		c.bind(&in)
 		need(len(in.IDs) >= 1 && len(in.IDs) <= 100, "ids")
 		return M{"results": stopTasks(c.user, in.IDs)}
+	})
+	handle(mux, "GET /api/apps/{id}/cover", authed, func(c *ctx) any {
+		id := c.pathID("id")
+		need(id > 0 && id <= maxAppID, "id")
+		img := cover(c, id)
+		if img == nil {
+			fail(404, "not_found", "这个游戏没有封面。")
+		}
+		return img
 	})
 	handle(mux, "GET /api/apps/resolve", authed, func(c *ctx) any {
 		q := c.r.URL.Query().Get("q")

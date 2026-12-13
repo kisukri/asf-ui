@@ -2,6 +2,7 @@ package panel
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -13,6 +14,7 @@ const sampleProfile = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 	<stateMessage><![CDATA[In non-Steam game<br/>]]></stateMessage>
 	<privacyState>public</privacyState>
 	<avatarMedium><![CDATA[https://avatars.fastly.steamstatic.com/x_medium.jpg]]></avatarMedium>
+	<avatarFull><![CDATA[https://avatars.fastly.steamstatic.com/x_full.jpg]]></avatarFull>
 	<mostPlayedGames>
 		<mostPlayedGame>
 			<gameName><![CDATA[OBS Studio]]></gameName>
@@ -36,6 +38,13 @@ func TestParseSteamProfile(t *testing.T) {
 	}
 	if p.Name != "human" || p.State != "in_game" || p.Game != "非 Steam 游戏" || !p.Public {
 		t.Fatalf("profile: %+v", p)
+	}
+	if p.avatarU != "https://avatars.fastly.steamstatic.com/x_full.jpg" {
+		t.Fatalf("large avatar: %q", p.avatarU)
+	}
+	other, err := parseSteamProfile([]byte(strings.Replace(sampleProfile, "https://avatars.fastly.steamstatic.com/x_full.jpg", "https://evil.example/x.jpg", 1)))
+	if err != nil || other.avatarU != "https://avatars.fastly.steamstatic.com/x_medium.jpg" {
+		t.Fatalf("fall back to the medium avatar: %+v %v", other, err)
 	}
 	if len(p.Games) != 2 || p.Games[0].Hours2Wk != 335.4 || p.Games[0].HoursTotal != 1581 || p.Games[0].Link == "" {
 		t.Fatalf("games: %+v", p.Games)

@@ -1,6 +1,10 @@
 package panel
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 func adminViewEnv(t *testing.T) (*testEnv, *fakeASF, int64, *CurrentUser) {
 	e := setupEnv(t)
@@ -41,20 +45,31 @@ func TestAdminSeesAndControlsAssignedBot(t *testing.T) {
 		t.Fatalf("both tasks should idle: %v", got)
 	}
 
-	at := listTasks(e.admin.ID, "", 50)
+	at := listTasks(e.admin.ID, "", 50, "")
 	if x := taskByID(at, ftid); x == nil || x["owner"] != "friend" {
 		t.Fatalf("admin should list the friend's task with its owner: %v", x)
 	}
 	if x := taskByID(at, atid); x == nil || x["owner"] != nil {
 		t.Fatalf("admin's own task has no owner label: %v", x)
 	}
-	if taskCounts(e.admin.ID)["running"] != int64(2) {
-		t.Fatalf("admin counts all tasks: %v", taskCounts(e.admin.ID))
+	if taskCounts(e.admin.ID, "")["running"] != int64(2) {
+		t.Fatalf("admin counts all tasks: %v", taskCounts(e.admin.ID, ""))
 	}
-	if ft := listTasks(e.friend.ID, "", 50); taskByID(ft, atid) != nil || taskByID(ft, ftid) == nil {
+	if l := listTasks(e.admin.ID, "", 50, "mine"); len(l) != 1 || taskByID(l, atid) == nil {
+		t.Fatalf("only the admin's own tasks: %v", l)
+	}
+	if l := listTasks(e.admin.ID, "", 50, "others"); len(l) != 1 || taskByID(l, ftid) == nil {
+		t.Fatalf("only friends' tasks: %v", l)
+	}
+	for _, who := range []string{"", "mine", "others", "x"} {
+		if taskByID(listTasks(e.friend.ID, "", 50, who), atid) != nil || len(listTasks(other.ID, "", 50, who)) != 0 {
+			t.Fatalf("who=%q must not widen what a friend sees", who)
+		}
+	}
+	if ft := listTasks(e.friend.ID, "", 50, ""); taskByID(ft, atid) != nil || taskByID(ft, ftid) == nil {
 		t.Fatal("friend lists only their own tasks")
 	}
-	if len(listTasks(other.ID, "", 50)) != 0 {
+	if len(listTasks(other.ID, "", 50, "")) != 0 {
 		t.Fatal("other users see no tasks")
 	}
 
@@ -107,4 +122,41 @@ func sameStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func TestFriendsCannotSeeEachOther(t *testing.T) {
+	e, f, cid, other := adminViewEnv(t)
+	f.set(func(f *fakeASF) { f.bots["b3"] = &fakeBot{Connected: true, Paused: true, Status: 1} })
+	refreshConn(e, cid)
+	assignBot(e.admin, botID(t, cid, "b2"), &other.ID)
+	newTask(t, e.friend, cid, "b1", "440", "fr-task-000001")
+	newTask(t, other, cid, "b2", "570", "ot-task-000001")
+
+	see := func(u *CurrentUser) string {
+		raw, _ := json.Marshal([]any{targets(u.ID), listTasks(u.ID, "", 1000, ""), farmingOverview(u, true), nowPlaying(u), listConnections(u.ID), activity(u)})
+		return string(raw)
+	}
+	for _, c := range []struct {
+		u    *CurrentUser
+		own  string
+		hide []string
+	}{
+		{e.friend, `"b1"`, []string{`"b2"`, `"b3"`, `"other"`, `"admin"`, `"c1"`, f.srv.URL}},
+		{other, `"b2"`, []string{`"b1"`, `"b3"`, `"friend"`, `"admin"`, `"c1"`, f.srv.URL}},
+	} {
+		got := see(c.u)
+		if !strings.Contains(got, c.own) {
+			t.Fatalf("%s should see %s: %s", c.u.Username, c.own, got)
+		}
+		for _, h := range c.hide {
+			if strings.Contains(got, h) {
+				t.Fatalf("%s can see %s: %s", c.u.Username, h, got)
+			}
+		}
+	}
+	for _, name := range []string{"b2", "b3"} {
+		if try(func() { ownedBot(e.friend.ID, cid, name) }) == nil {
+			t.Fatalf("friend must not act on %s", name)
+		}
+	}
 }

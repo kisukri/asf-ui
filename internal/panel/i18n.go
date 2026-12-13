@@ -1,7 +1,6 @@
 package panel
 
 import (
-	"bytes"
 	"encoding/json"
 	"io/fs"
 	"net/http"
@@ -12,8 +11,9 @@ import (
 )
 
 type msgPattern struct {
-	re *regexp.Regexp
-	tr [2]string
+	source string
+	re     *regexp.Regexp
+	tr     [2]string
 }
 
 var (
@@ -59,7 +59,7 @@ func setCatalog(raw map[string][]string) {
 			}
 		}
 		sb.WriteString("$")
-		patterns = append(patterns, msgPattern{regexp.MustCompile(sb.String()), catalog[k]})
+		patterns = append(patterns, msgPattern{k, regexp.MustCompile(sb.String()), catalog[k]})
 	}
 	sort.Slice(patterns, func(i, j int) bool { return len(patterns[i].re.String()) > len(patterns[j].re.String()) })
 }
@@ -126,7 +126,13 @@ func tr(lang, s string) string {
 			if n < 0 || n >= len(args) {
 				return ""
 			}
-			return trList(lang, args[n])
+			switch p.source {
+			case "%s不存在，或你无权访问。", "任务已是“%s”状态", "无法连接 ASF：%s", "写入 ASF 配置失败：%s":
+				return tr(lang, args[n])
+			case "这些设置刚被别人改过：%s。已为你显示最新内容，请确认后再保存。":
+				return trList(lang, args[n])
+			}
+			return args[n]
 		})
 	}
 	return s
@@ -146,34 +152,60 @@ func trList(lang, s string) string {
 	return strings.Join(parts, "、")
 }
 
+// displayText distinguishes generated labels from user data in fields such as "name".
+type displayText string
+
 func localize(lang string, v any) any {
 	if lang != "ja" && lang != "en" {
 		return v
 	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return v
-	}
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.UseNumber()
-	var out any
-	if dec.Decode(&out) != nil {
-		return v
-	}
-	return walk(lang, out)
+	return localizeField(lang, "", v)
 }
 
-func walk(lang string, v any) any {
+func localizeField(lang, field string, v any) any {
 	switch x := v.(type) {
+	case displayText:
+		return tr(lang, string(x))
 	case string:
-		return tr(lang, x)
-	case map[string]any:
-		for k, e := range x {
-			x[k] = walk(lang, e)
+		switch field {
+		case "message", "hint", "error", "refresh_error", "last_error", "status_message",
+			"status_text", "state_text", "timing_text", "stop_reason_text", "text", "warnings":
+			return tr(lang, x)
 		}
-	case []any:
+	case M:
+		if x == nil || field == "assigned" {
+			return x // assignment keys are arbitrary bot names
+		}
+		out := make(M, len(x))
+		for k, e := range x {
+			out[k] = localizeField(lang, k, e)
+		}
+		return out
+	case []M:
+		if x == nil {
+			return x
+		}
+		out := make([]M, len(x))
 		for i, e := range x {
-			x[i] = walk(lang, e)
+			out[i] = localizeField(lang, "", e).(M)
+		}
+		return out
+	case []any:
+		if x == nil {
+			return x
+		}
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = localizeField(lang, field, e)
+		}
+		return out
+	case []string:
+		if field == "warnings" && x != nil {
+			out := make([]string, len(x))
+			for i, message := range x {
+				out[i] = tr(lang, message)
+			}
+			return out
 		}
 	}
 	return v

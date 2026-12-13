@@ -2,6 +2,7 @@ package panel
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -130,7 +131,7 @@ func updateConnection(u *CurrentUser, cid int64, name, address, password *string
 	sets := []string{}
 	args := []any{}
 	fields := []string{}
-	changedTarget := false
+	changedTarget, moved := false, false
 	if name != nil && strings.TrimSpace(*name) != "" && strings.TrimSpace(*name) != row.Str("name") {
 		n := validateConnName(*name)
 		if one(db, "SELECT 1 FROM asf_connections WHERE user_id = ? AND name = ? AND id != ?", u.ID, n, cid) != nil {
@@ -144,6 +145,7 @@ func updateConnection(u *CurrentUser, cid int64, name, address, password *string
 		args = append(args, box.Encrypt(t.Display(), aad(u.ID, "url")), maskTarget(t), box.Fingerprint(fmt.Sprintf("%s:%d", t.Host, t.Port)))
 		fields = append(fields, "url_hint")
 		changedTarget = true
+		moved = box.Fingerprint(fmt.Sprintf("%s:%d", t.Host, t.Port)) != row.Str("url_fingerprint")
 	}
 	if clearPassword {
 		sets, args = append(sets, "password_enc = ?"), append(args, nil)
@@ -161,7 +163,13 @@ func updateConnection(u *CurrentUser, cid int64, name, address, password *string
 		sets = append(sets, "status = 'untested'", "status_message = NULL")
 		fields = append(fields, "credentials")
 	}
-	exec(db, "UPDATE asf_connections SET "+strings.Join(sets, ", ")+" WHERE id = ? AND user_id = ?", append(args, cid, u.ID)...)
+	db.tx(func(tx Q) {
+		exec(tx, "UPDATE asf_connections SET "+strings.Join(sets, ", ")+" WHERE id = ? AND user_id = ?", append(args, cid, u.ID)...)
+		if moved {
+			// unfinished creations belong to the old ASF; a same-named bot on the new one is not theirs
+			exec(tx, "DELETE FROM bot_creations WHERE connection_id = ?", cid)
+		}
+	})
 	record(db, "connection_update", "connection", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d", cid),
 		Detail: M{"fields": fields}})
 	row = getOwnedConnection(u.ID, cid)
@@ -199,8 +207,10 @@ func testConnection(u *CurrentUser, row Row) M {
 	}
 
 	var ids []int64
+	locked := map[int64]bool{}
 	for _, r := range all(db, "SELECT id FROM bots WHERE connection_id = ? AND present = 1", cid) {
 		ids = append(ids, r.Int("id"))
+		locked[r.Int("id")] = true
 	}
 	ctx, cancel := adminLockCtx()
 	defer cancel()
@@ -224,6 +234,7 @@ func testConnection(u *CurrentUser, row Row) M {
 		note = fmt.Sprintf("有 %d 个 Bot 的名称包含空格、逗号等字符，本网站无法安全地操作它们，已忽略。", skipped)
 	}
 	if len(safe) > 200 {
+		sort.Strings(safe)
 		safe = safe[:200]
 	}
 	var ver any
@@ -231,18 +242,17 @@ func testConnection(u *CurrentUser, row Row) M {
 		ver = version
 	}
 	db.tx(func(tx Q) {
-		seen := map[string]bool{}
-		for _, n := range safe {
-			seen[n] = true
-		}
+		// Check only the bots covered by our locks against the full snapshot.
+		// A new creation may have committed while ListBots was in flight.
 		for _, r := range all(tx, "SELECT id, name FROM bots WHERE connection_id = ? AND present = 1", cid) {
-			if !seen[r.Str("name")] {
+			if locked[r.Int("id")] && bots[r.Str("name")] == nil {
 				forgetBotTx(tx, r.Int("id"))
 			}
 		}
 		for _, n := range safe {
-			exec(tx, `INSERT INTO bots (connection_id, name, present, last_seen_at) VALUES (?, ?, 1, ?)
-				ON CONFLICT(connection_id, name) DO UPDATE SET present = 1, last_seen_at = excluded.last_seen_at`, cid, n, t)
+			exec(tx, `INSERT INTO bots (connection_id, name, present, last_seen_at)
+				SELECT ?, ?, 1, ? WHERE NOT EXISTS (SELECT 1 FROM bot_creations WHERE connection_id = ? AND name = ?)
+				ON CONFLICT(connection_id, name) DO UPDATE SET present = 1, last_seen_at = excluded.last_seen_at`, cid, n, t, cid, n)
 		}
 		exec(tx, `UPDATE asf_connections SET status = 'ok', status_message = ?, asf_version = ?, last_tested_at = ?,
 			last_ok_at = ? WHERE id = ?`, note, ver, t, t, cid)

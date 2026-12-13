@@ -46,6 +46,7 @@ type steamProfileXML struct {
 	StateMessage string `xml:"stateMessage"`
 	PrivacyState string `xml:"privacyState"`
 	AvatarMedium string `xml:"avatarMedium"`
+	AvatarFull   string `xml:"avatarFull"`
 	InGame       struct {
 		GameName string `xml:"gameName"`
 	} `xml:"inGameInfo"`
@@ -77,6 +78,9 @@ func parseSteamProfile(raw []byte) (*demoProfile, error) {
 		return nil, errors.New("not a profile")
 	}
 	p := &demoProfile{Name: cleanText(x.Name, 64), Public: x.PrivacyState == "public", Games: []demoGame{}, avatarU: strings.TrimSpace(x.AvatarMedium)}
+	if u := strings.TrimSpace(x.AvatarFull); avatarAllowed(u) {
+		p.avatarU = u
+	}
 	switch strings.TrimSpace(x.OnlineState) {
 	case "in-game":
 		p.State = "in_game"

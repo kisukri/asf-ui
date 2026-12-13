@@ -4,7 +4,8 @@
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
   const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ESC[c]);
-  const S = { me: null, csrf: null, prefs: null, features: {}, page: null, modal: 0 };
+  const S = { manyConns: false, me: null, csrf: null, prefs: null, features: {}, page: null };
+  const modals = [];
 
   const LANGS = [['zh', '中文', 'zh-CN'], ['ja', '日本語', 'ja'], ['en', 'English', 'en']];
   let LANG = 'zh';
@@ -75,6 +76,7 @@
     sec = Math.max(0, Math.round(sec || 0));
     const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
     if (d) return t('%d 天 %d 小时', d, h);
+    if (h && !m) return t('%d 小时', h);
     if (h) return t('%d 小时 %d 分', h, m);
     if (m) return t('%d 分钟', m);
     return sec ? t('不到 1 分钟') : t('%d 分钟', 0);
@@ -92,6 +94,38 @@
   }
   function gameHtml(appId, name) {
     return name ? `${esc(name)} <span class="muted small">App ${esc(appId)}</span>` : `App ID ${esc(appId)}`;
+  }
+  const gameName = (appId, name) => esc(name || `App ${appId}`);
+  const tickerName = (appId, name) => `<span class="ticker" title="${gameName(appId, name)}"><span>${gameName(appId, name)}</span></span>`;
+  // long names stay on one line and scroll; timed off the animation clock so a refresh doesn't jump back
+  function runTickers() {
+    const boxes = [...document.querySelectorAll('.ticker')].filter((el) => el.clientWidth);
+    const over = boxes.map((el) => Math.ceil(el.firstChild.offsetWidth - el.clientWidth + 10));
+    boxes.forEach((el, i) => {
+      const on = over[i] > 0;
+      const key = on ? String(over[i]) : '';
+      if ((el.dataset.over || '') === key) return;
+      el.dataset.over = key;
+      el.classList.toggle('run', on);
+      if (!on) return;
+      const shift = over[i] + 24;
+      const secs = 3 + shift / 18;
+      el.style.setProperty('--shift', `${-shift}px`);
+      el.style.setProperty('--secs', `${secs}s`);
+      el.style.setProperty('--at', `${-((document.timeline.currentTime / 1000) % (secs * 2))}s`);
+    });
+  }
+  let tickerFrame = 0;
+  const queueTickers = () => { tickerFrame ||= requestAnimationFrame(() => { tickerFrame = 0; runTickers(); }); };
+  const openLists = new Set();
+  const noCover = new Set();
+  const cover = (appId, name) => `<span class="cover" aria-hidden="true"><b>${esc([...(name || '#')][0])}</b>${noCover.has(String(appId)) ? ''
+    : `<img src="/api/apps/${Number(appId)}/cover" data-cover="${Number(appId)}" alt="" loading="lazy">`}</span>`;
+  // a bot can idle 32 games, so long lists stay folded
+  function gameList(games, key, style = 'list') {
+    if (games.length <= 3) return games.map((g) => gameName(g.app_id, g.name)).join(sep());
+    return `<details class="games" data-key="${esc(key)}" ${openLists.has(key) ? 'open' : ''}><summary>${t('%d 个游戏', games.length)}</summary>
+      <div class="tiles ${style}">${games.map((g) => `<div class="game">${cover(g.app_id, g.name)}<div class="game-info"><div class="game-name">${tickerName(g.app_id, g.name)}</div></div></div>`).join('')}</div></details>`;
   }
   function newKey() {
     const a = new Uint8Array(16);
@@ -127,13 +161,15 @@
   const FARM_KIND = { idling: 'ok', farming: 'ok', stopped: 'muted', idle: 'done', waiting: 'info', offline: 'err',
     needs_input: 'warn', occupied: 'warn', playtime: 'info' };
   const CONN_KIND = { ok: 'ok', untested: 'muted', disabled: 'muted' };
-  function noTargetsHtml(what) {
-    return S.features.user_connections
-      ? `<div class="panel empty"><h2>${t('还没有 ASF 连接')}</h2><p>${what}</p><a class="btn primary" href="#/connections">${t('添加 ASF 连接')}</a></div>`
-      : `<div class="panel empty"><h2>${t('还没有可用的 Bot')}</h2><p>${t('管理员还没有为你分配 Bot。如果管理员给了你新建额度，可以点“现在在挂”旁边的“新建 Bot”。')}</p></div>`;
+  function noTargetsHtml() {
+    return `<section class="panel empty"><h2>${t('还没有可用的 Bot')}</h2>
+      <p>${t('一个 Bot 对应一个 Steam 账号。回到首页，按提示完成设置。')}</p>
+      <a class="btn primary" href="#/">${t('查看下一步')}</a></section>`;
   }
+  const meta = (...parts) => `<div class="meta">${parts.filter(Boolean).map((x) => `<span>${x}</span>`).join('')}</div>`;
+  const drops = (n) => (n > 0 ? `<span class="drops" aria-hidden="true">${'<i></i>'.repeat(Math.min(n, 15))}</span>` : '');
   const badge = (kind, text) => `<span class="badge b-${esc(kind)}">${esc(text)}</span>`;
-  const assignedTag = (name) => (name ? ` <span class="tag owner" title="${esc(t('已分配给 %s', name))}">→ ${esc(name)}</span>` : '');
+  const assignedTag = (name) => (name ? ` <span class="tag owner">${esc(t('已分配给 %s', name))}</span>` : '');
 
   function toast(msg, kind = 'info', ms = 4500) {
     const el = document.createElement('div');
@@ -146,11 +182,13 @@
   const showError = (e) => toast(errText(e), 'error', 7000);
 
   function openModal({ title, body = '', wide = false, actions = [{ label: t('关闭'), value: null }] }) {
-    S.modal++;
+    const opener = document.activeElement;
+    const parent = modals.at(-1)?.el || $('#app');
+    const titleId = `modal-title-${modals.length}`;
     const back = document.createElement('div');
     back.className = 'backdrop';
-    back.innerHTML = `<div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="mtitle">
-      <div class="modal-head"><h2 id="mtitle">${esc(title)}</h2><button class="btn ghost icon" data-close aria-label="${t('关闭')}">✕</button></div>
+    back.innerHTML = `<div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="${titleId}">
+      <div class="modal-head"><h2 id="${titleId}">${esc(title)}</h2><button class="btn ghost icon" data-close aria-label="${t('关闭')}">✕</button></div>
       <div class="modal-body">${body}</div>
       <div class="modal-foot">${actions.map((a, i) =>
         `<button class="btn ${a.kind || ''}" data-idx="${i}">${esc(a.label)}</button>`).join('')}</div></div>`;
@@ -159,13 +197,15 @@
     const done = new Promise((r) => { resolve = r; });
     const close = (v) => {
       if (!back.isConnected) return;
+      while (modals.at(-1).el !== back) modals.at(-1).close(null);
+      modals.pop();
       back.remove();
-      S.modal--;
-      document.removeEventListener('keydown', onKey);
+      parent.inert = false;
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
       resolve(v);
     };
-    const onKey = (e) => { if (e.key === 'Escape') close(null); };
-    document.addEventListener('keydown', onKey);
+    modals.push({ el: back, close });
+    parent.inert = true;
     back.addEventListener('click', (e) => {
       if (e.target === back || e.target.closest('[data-close]')) return close(null);
       const b = e.target.closest('.modal-foot [data-idx]');
@@ -192,8 +232,25 @@
       if (dy > 110) close(null); else sheet.style.transform = '';
     });
     const first = $('.modal-foot .primary', back) || $('.modal-foot .btn', back);
-    if (first && window.matchMedia('(pointer: fine)').matches) first.focus();
+    (first || $('[data-close]', back)).focus({ preventScroll: true });
     return { el: back, body: $('.modal-body', back), close, done };
+  }
+
+  function modalKeydown(e) {
+    const top = modals.at(-1);
+    if (!top || e.defaultPrevented) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      top.close(null);
+    } else if (e.key === 'Tab') {
+      const items = $$('button, input, select, textarea, a[href], [tabindex]', top.el)
+        .filter((el) => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length);
+      const index = items.indexOf(document.activeElement);
+      if (index < 0 || index === (e.shiftKey ? 0 : items.length - 1)) {
+        e.preventDefault();
+        items.at(e.shiftKey ? -1 : 0)?.focus();
+      }
+    }
   }
 
   async function confirmBox(title, html, { confirm = t('确认'), danger = false, onConfirm = null } = {}) {
@@ -210,21 +267,30 @@
   async function busy(btn, fn) {
     if (!btn || btn.disabled) return;
     const old = btn.textContent;
+    const restoreFocus = btn === document.activeElement && btn.closest('.modal');
     btn.disabled = true;
     btn.classList.add('busy');
     btn.textContent = t('处理中…');
     try { return await fn(); } finally {
-      if (btn.isConnected) { btn.disabled = false; btn.classList.remove('busy'); btn.textContent = old; }
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.classList.remove('busy');
+        btn.textContent = old;
+        if (restoreFocus && document.activeElement === document.body) btn.focus({ preventScroll: true });
+      }
     }
   }
 
   function resultsHtml(results) {
     return `<ul class="plain">${results.map((r) => `<li>${r.ok ? badge('ok', t('成功')) : badge('err', t('失败'))}
-      <strong>${esc(r.label || r.bot || r.id)}</strong> ${esc(r.message || '')}${r.hint ? ` <span class="muted">${esc(r.hint)}</span>` : ''}</li>`).join('')}</ul>`;
+      <strong>${r.connection ? `${esc(r.connection)} / ` : ''}${esc(r.label || r.bot || r.id)}</strong> ${esc(r.message || '')}${r.hint ? ` <span class="muted">${esc(r.hint)}</span>` : ''}</li>`).join('')}</ul>`;
   }
 
   const svg = (d) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
   const ICONS = {
+    check: svg('<path d="m5 12 4 4 10-10"/>'),
+    plus: svg('<path d="M5 12h14M12 5v14"/>'),
+    more: svg('<path stroke-width="3" d="M5 12h.01M12 12h.01M19 12h.01"/>'),
     playtime: svg('<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M9.5 2.5h5"/>'),
     overview: svg('<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>'),
     farming: svg('<rect x="6" y="3.5" width="12" height="16" rx="2"/><path d="M3.5 7v11a3 3 0 0 0 3 3h9"/><path d="M10 9.5l2 2 3-3.5"/>'),
@@ -232,28 +298,31 @@
     settings: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
     admin: svg('<path d="M12 3l7.5 3v5.5c0 4.5-3.2 8.3-7.5 9.5-4.3-1.2-7.5-5-7.5-9.5V6z"/><path d="M9 12l2 2 4-4"/>'),
   };
-  const NAV = [['', '游戏时长', '时长', 'playtime'], ['overview', '总览', '总览', 'overview'], ['farming', '卡牌挂机', '挂卡', 'farming'],
-    ['connections', 'ASF 连接', '连接', 'connections'], ['settings', '设置', '设置', 'settings']];
+  const PRIMARY = [['', '首页', '首页', 'overview'], ['playtime', '游戏时长', '时长', 'playtime'], ['farming', '卡牌挂机', '挂卡', 'farming']];
+  const brand = '<span class="mark">ASF</span><span class="word">Panel</span>';
+  const navLink = (path, compact = false) => ([p, full, short, icon]) =>
+    `<a href="#/${p}"${p === path ? ' class="active" aria-current="page"' : ''}>${ICONS[icon]}${compact ? `<span>${t(short)}</span>` : `<span class="l-full">${t(full)}</span><span class="l-short">${t(short)}</span>`}</a>`;
 
   function renderShell(path) {
-    const items = NAV.filter(([p]) => p !== 'connections' || S.features.user_connections)
-      .concat(S.me.is_admin ? [['admin', '后台管理', '管理员', 'admin']] : []);
-    const link = ([p, full, short, icon]) => `<a href="#/${p}" class="${p === path ? 'active' : ''}"${p === path ? ' aria-current="page"' : ''}>${ICONS[icon]}<span class="l-full">${t(full)}</span><span class="l-short">${t(short)}</span></a>`;
-    $('#app').innerHTML = `<div class="layout">
-      <aside class="sidebar">
-        <a class="brand" href="#/"><span class="mark">ASF</span><span class="word">Panel</span></a>
-        <nav class="nav" aria-label="${t('导航')}">${items.map(link).join('')}</nav>
-        <div class="spacer"></div>
-        <div class="userbox">
-          <div class="who"><span class="avatar">${esc(S.me.username.slice(0, 1).toUpperCase())}</span>
-            <span><span class="name">${esc(S.me.username)}</span>${S.me.is_admin ? `<span class="role">${t('管理员')}</span>` : ''}</span></div>
-          ${langSwitch()}
-          <button class="btn ghost sm" data-logout>${t('退出登录')}</button>
-          ${copyright()}
-        </div>
-      </aside>
-      <main class="main"><div id="main"></div><footer class="foot">${copyright()}</footer></main></div>
-      <nav class="tabbar" aria-label="${t('导航')}">${items.map(([p, , short, icon]) => `<a href="#/${p}" class="${p === path ? 'active' : ''}"${p === path ? ' aria-current="page"' : ''}>${ICONS[icon]}<span>${t(short)}</span></a>`).join('')}</nav>`;
+    const tools = [];
+    if (S.features.user_connections) tools.push(['connections', 'ASF 连接', '连接', 'connections']);
+    if (S.me.is_admin) tools.push(['admin', '后台管理', '管理员', 'admin']);
+    tools.push(['settings', '设置', '设置', 'settings']);
+    const mobileTools = tools.length === 1 ? navLink(path, true)(tools[0])
+      : `<button type="button" id="more" aria-haspopup="dialog" class="${tools.some(([p]) => p === path) ? 'active' : ''}">${ICONS.more}<span>${t('更多')}</span></button>`;
+    $('#app').innerHTML = `<header class="topbar"><div class="topbar-in">
+        <a class="brand" href="#/">${brand}</a>
+        <nav class="nav" aria-label="${t('导航')}">${PRIMARY.map(navLink(path)).join('')}<span class="nav-gap"></span>${tools.map(navLink(path)).join('')}</nav>
+        <div class="userbox">${langSwitch()}<span class="name" title="${S.me.is_admin ? t('管理员') : ''}">${esc(S.me.username)}</span>
+          <button class="btn ghost sm" data-logout>${t('退出登录')}</button></div>
+      </div></header>
+      <main class="main"><div id="main"></div><footer class="foot">${copyright()}</footer></main>
+      <nav class="tabbar" aria-label="${t('导航')}">${PRIMARY.map(navLink(path, true)).join('')}${mobileTools}</nav>`;
+    $('#more')?.addEventListener('click', () => {
+      const m = openModal({ title: t('管理与设置'), body: `<nav class="nav more-links">${tools.map(navLink(path)).join('')}</nav>` });
+      m.body.addEventListener('click', (e) => { if (e.target.closest('a')) m.close(null); });
+      $('a', m.body).focus();
+    });
     return $('#main');
   }
 
@@ -268,72 +337,107 @@
   function demoHtml(d) {
     if (!d || !d.enabled) return '';
     const p = d.profile;
-    const avatar = p && /^data:image\/(jpeg|png);base64,/.test(p.avatar || '') ? `<img class="demo-avatar" src="${p.avatar}" alt="">` : '<div class="demo-avatar"></div>';
-    if (!p) {
-      return `<section class="demo" aria-live="polite"><div class="demo-top">${avatar}<div class="demo-id"><span class="demo-eyebrow">${t('展示账号')}</span>
-        <span class="demo-name muted">${d.error ? t('暂时连不上 Steam。') : t('正在读取 Steam 资料…')}</span></div></div></section>`;
-    }
-    const states = { in_game: t('挂机中'), online: t('在线'), offline: t('离线') };
-    const time = `<div class="demo-time">${p.state === 'in_game' ? t('挂卡/挂机 正常运行中~') : p.state === 'online' ? t('在线，但现在没在挂机') : t('现在没有在挂机')}</div>`;
-    const games = (p.games || []).length
-      ? `<ul class="demo-games">${p.games.map((g) => `<li><span>${g.link ? `<a href="${esc(g.link)}" target="_blank" rel="noopener noreferrer">${esc(g.name)}</a>` : esc(g.name)}</span>
-          <span class="h">${t('近两周 %s 小时', fmtHours(g.hours_2wk))} · ${t('累计 %s 小时', fmtHours(g.hours_total))}</span></li>`).join('')}</ul>`
-      : (p.public ? '' : `<p class="muted small">${t('这个账号的资料没有公开。')}</p>`);
-    return `<section class="demo" aria-live="polite">
-      <div class="demo-top">${avatar}<div class="demo-id"><span class="demo-eyebrow">${t('展示账号')}</span><span class="demo-name">${esc(p.name)}</span></div>
-        <span class="demo-state ${esc(p.state)}"><span class="dot"></span>${esc(states[p.state] || p.state)}</span></div>
-      ${time}${games}
-      <div class="demo-foot"><span>${d.stale ? t('暂时连不上 Steam，显示的是上次的数据。') : t('来自 Steam 公开资料，每 2 分钟更新')} · ${fmtTime(d.checked_at)}</span>
-        <a href="${esc(d.profile_url)}" target="_blank" rel="noopener noreferrer">${t('在 Steam 查看')}</a></div></section>`;
+    const label = `<div class="demo-label">${t('Demo 账号')}</div>`;
+    if (!p) return `<div class="demo">${label}<div class="muted">${d.error ? t('暂时连不上 Steam。') : t('正在读取 Steam 资料…')}</div></div>`;
+    const avatar = /^data:image\/(jpeg|png);base64,/.test(p.avatar || '') ? `<img src="${p.avatar}" alt="">` : '';
+    const text = p.state === 'in_game' ? t('挂卡/挂机 正常运行中~') : p.state === 'online' ? t('在线，但现在没在挂机') : t('现在没有在挂机');
+    const item = (g) => `<li>${g.link ? `<a href="${esc(g.link)}" target="_blank" rel="noopener noreferrer">${esc(g.name)}</a>` : esc(g.name)}
+      <span class="muted">${t('%s 小时', fmtHours(g.hours_2wk))}</span></li>`;
+    const [first, ...rest] = p.games || [];
+    const games = first ? `<div class="demo-games"><h3>${t('近两周在玩')}</h3><ul class="plain">${item(first)}</ul>
+      ${rest.length ? `<details data-key="demo" ${openLists.has('demo') ? 'open' : ''}><summary>${t('还有 %d 个', rest.length)}</summary><ul class="plain">${rest.map(item).join('')}</ul></details>` : ''}</div>` : '';
+    return `<div class="demo has-profile">
+      <div class="demo-who">${avatar}<div><b>${esc(p.name)}</b>
+        <a href="${esc(d.profile_url)}" target="_blank" rel="noopener noreferrer">${t('Steam 主页')}</a></div></div>
+      <div class="demo-main"><div class="demo-label">${t('Demo 账号当前状态：')}</div>
+        <div class="demo-state ${esc(p.state)}">${text}</div>
+        ${games}<div class="muted small">${d.stale ? `${t('暂时连不上 Steam，显示的是上次的数据。')} ` : ''}${t('来自 Steam 公开资料，上次更新于 %s', fmtTime(d.checked_at))}</div></div></div>`;
   }
-  async function loadDemo(sel) {
+  async function loadDemo(el) {
     let d;
     try { d = await api('GET', '/api/demo'); } catch (e) { return; }
-    const el = $(sel);
-    if (el) el.innerHTML = demoHtml(d);
+    if (el.isConnected) el.innerHTML = demoHtml(d);
   }
 
   async function route() {
     clearInterval(demoTimer);
-    const path = (location.hash || '#/').replace(/^#\/?/, '').split('?')[0];
+    const [name, search] = location.hash.replace(/^#\/?/, '').split('?');
+    const path = name === 'overview' || !Object.hasOwn(PAGES, name) ? '' : name;
     const pub = path === 'login' || path === 'register';
     if (!S.me && !pub) { location.hash = '#/login'; return; }
     if (S.me && pub) { location.hash = '#/'; return; }
     const page = PAGES[path] || PAGES[''];
     if (page.admin && !S.me.is_admin) { location.hash = '#/'; return; }
     if (page === Connections && !S.features.user_connections) { location.hash = '#/'; return; }
-    S.page = page;
-    while (S.modal > 0) { const b = $('.backdrop'); if (b) b.remove(); S.modal--; }
+    while (modals.length) modals.at(-1).close(null);
+    // Isolate asynchronous renders, even when navigating back to the same page.
+    const view = Object.create(page);
+    view.params = new URLSearchParams(search);
+    if (S.page && Object.getPrototypeOf(S.page) === page) {
+      if ('tab' in page) view.tab = S.page.tab;
+      if ('filter' in page) view.filter = S.page.filter;
+    }
+    if (page.sel) view.sel = new Set();
+    S.page = view;
     const root = pub ? $('#app') : renderShell(path);
-    try { await page.render(root); } catch (e) { root.innerHTML = `<div class="note err">${esc(errText(e))}</div>`; }
+    window.scrollTo(0, 0);
+    try {
+      await view.render(root);
+      if (view !== S.page) return;
+      view.ready = true;
+      if (pub) {
+        const slot = $('#demo-slot', root);
+        loadDemo(slot);
+        demoTimer = setInterval(() => { if (document.visibilityState === 'visible') loadDemo(slot); }, 60000);
+      }
+    } catch (e) {
+      if (view === S.page) showRetry(root, e, route);
+    }
+  }
+
+  function showRetry(target, error, retry) {
+    target.innerHTML = `<div class="note err" role="alert">${esc(errText(error))} <button class="btn sm" data-retry>${t('重试')}</button></div>`;
+    $('[data-retry]', target).addEventListener('click', retry);
+  }
+
+  async function refreshView(view, target, load, render) {
+    if (view !== S.page) return;
+    const request = Symbol();
+    view.pending = request;
+    const current = () => view === S.page && request === view.pending;
+    try {
+      const data = await load();
+      if (current()) render(data);
+    } catch (e) {
+      if (current()) showRetry(target, e, () => view.show ? view.show() : view.refresh());
+    } finally {
+      if (current()) view.pending = null;
+    }
   }
 
   function autoRefresh() {
     const p = S.page;
-    if (!p || !p.refresh || S.modal || document.visibilityState !== 'visible') return;
+    if (!p?.ready || !p.refresh || p.pending || modals.length || document.visibilityState !== 'visible') return;
     const a = document.activeElement;
     if (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return;
+    if (a?.matches('summary:focus-visible, button:focus-visible, a:focus-visible')) return;
     p.refresh(true).catch(() => {});
   }
 
   const head = (title, lead = '', extra = '') => `<div class="page-head"><div><h1>${title}</h1>${lead ? `<p class="lead">${lead}</p>` : ''}</div>${extra}</div>`;
 
   function authShell(inner) {
-    setTimeout(() => {
-      loadDemo('#demo-slot');
-      demoTimer = setInterval(() => { if (document.visibilityState === 'visible') loadDemo('#demo-slot'); }, 60000);
-    }, 0);
-    return `<div class="auth"><div class="auth-top"><span class="brand"><span class="mark">ASF</span><span class="word">Panel</span></span>${langSwitch()}</div>
+    return `<div class="auth"><div class="auth-top"><span class="brand">${brand}</span>${langSwitch()}</div>
       <div class="auth-body">${inner}<div id="demo-slot"></div></div><div class="auth-foot">${copyright()}</div></div>`;
   }
 
   const Login = {
     async render(root) {
       root.innerHTML = authShell(`<form class="card form" id="f" novalidate>
-        <div><h1>${t('登录')}</h1><p class="sub">${t('卡牌挂机与游戏时长，一处管理。')}</p></div>
+        <div><h1>${t('登录')}</h1><p class="sub">${t('请用面板账号登录。进入后再连接 Steam。')}</p></div>
         <div class="field"><label for="u">${t('用户名')}</label><input id="u" type="text" autocomplete="username" required maxlength="64"></div>
         <div class="field"><label for="p">${t('密码')}</label><input id="p" type="password" autocomplete="current-password" required maxlength="128"></div>
-        <div id="msg"></div>
+        <div id="msg" role="alert"></div>
         <button class="btn primary block" type="submit">${t('登录')}</button>
         <div class="alt">${t('有邀请码？')} <a href="#/register">${t('注册账户')}</a></div></form>`);
       $('#f').addEventListener('submit', async (e) => {
@@ -345,7 +449,7 @@
             await loadMe();
             location.hash = '#/';
           } catch (err) {
-            $('#msg').innerHTML = `<div class="note err">${esc(errText(err))}</div>`;
+            if (this === S.page) $('#msg').innerHTML = `<div class="note err">${esc(errText(err))}</div>`;
           }
         });
       });
@@ -364,7 +468,7 @@
         <div class="field"><label for="p">${t('密码')}</label><input id="p" type="password" autocomplete="new-password" maxlength="128" required>
           <div class="help">${t('至少 10 个字符。不要使用你的 Steam 密码。')}</div></div>
         <div class="field"><label for="p2">${t('确认密码')}</label><input id="p2" type="password" autocomplete="new-password" maxlength="128" required></div>
-        <div id="msg"></div>
+        <div id="msg" role="alert"></div>
         <button class="btn primary block" type="submit">${t('注册并登录')}</button>
         <div class="alt">${t('已有账户？')} <a href="#/login">${t('登录')}</a></div></form>`);
       $('#f').addEventListener('submit', async (e) => {
@@ -376,7 +480,7 @@
             await api('POST', '/api/auth/register', { invite_code: $('#c').value, username: $('#u').value.trim(), password: $('#p').value });
             await loadMe();
             toast(t('注册成功，欢迎！'), 'ok');
-            location.hash = S.features.user_connections ? '#/connections' : '#/';
+            location.hash = '#/';
           } catch (err) {
             msg.innerHTML = `<div class="note err">${esc(errText(err))}</div>`;
           }
@@ -387,62 +491,219 @@
 
   const STATUS_TABS = [['running', '运行中'], ['queued', '排队中'], ['completed', '已完成'], ['stopped', '已停止'], ['failed', '失败']];
 
+  // the admin's own accounts; friends' are kept apart
+  const isMine = (b) => !b.assigned_to || b.assigned_to === S.me.username;
+  function friendsFold(key, count, html, open) {
+    return count ? `<details class="friends-fold" data-key="${key}" ${open || openLists.has(key) ? 'open' : ''}><summary>${t('别的账号')} <span class="muted">${count}</span></summary>${html}</details>` : '';
+  }
+  const hasBot = (x) => x.enabled && x.bots.length > 0;
+  const canCreate = (info) => info?.hosts.length && (info.quota < 0 || info.used < info.quota);
+  const newBotButton = (kind = 'sm') => `<button class="btn ${kind}" data-act="newbot">${ICONS.plus}${t('新建 Bot')}</button>`;
+  async function renderNewBotButton(view) {
+    const slot = $('#newbotbtn', view.root);
+    if (!slot) return;
+    try {
+      const info = await api('GET', '/api/bots/mine');
+      if (view === S.page) slot.innerHTML = canCreate(info) ? newBotButton() : '';
+    } catch (err) { /* Creating another bot is optional. */ }
+  }
+
+  const loginButton = (cid, bot, required) => `<button class="btn primary sm" data-act="signin" data-cid="${cid}" data-bot="${esc(bot)}" data-input="${esc(required)}">${t('登录 Steam')}</button>`;
+  const startLink = (cid, bot) => `#/playtime?new=1&cid=${cid}&bot=${encodeURIComponent(bot)}`;
+  const activity = (task) => task.status === 'running' || task.status === 'queued';
+
+  function setupGuide(targets, info) {
+    const own = targets.filter((x) => x.owned);
+    const connected = own.some((x) => x.enabled && x.status === 'ok');
+    const create = canCreate(info) && (!S.me.is_admin || connected);
+    const editConnection = S.features.user_connections && (S.me.is_admin || own.length > 0);
+    const connect = `<a class="btn ${editConnection ? 'primary' : ''}" href="#/connections">${own.length ? t('检查 ASF 连接') : t('添加 ASF 连接')}</a>`;
+    let title, copy, action;
+    if (info?.pending?.length) {
+      title = t('正在确认「%s」是否创建成功', esc(info.pending.join(sep())));
+      copy = t('ASF 没有及时回应。面板会自动核对，通常一两分钟就有结果，不用重新创建。');
+      action = `<button class="btn primary" data-act="refresh">${t('刷新')}</button>`;
+    } else if (create) {
+      title = t('添加你的 Steam 账号');
+      copy = t('一个 Bot 对应一个 Steam 账号。先给它取名，再按提示登录 Steam。');
+      action = newBotButton('primary');
+    } else if (connected) {
+      title = t('还没有可用的 Bot');
+      copy = t('请先在 ASF 中添加 Bot，再重新测试连接以更新列表。');
+      action = connect;
+    } else if (editConnection) {
+      title = own.length ? t('检查 ASF 连接') : t('先连接你的 ASF');
+      copy = own.length ? t('请重新启用或测试连接。连接成功后，就能选择已有 Bot 或新建一个。')
+        : t('ASF 是负责运行游戏的程序。请先启动 ASF，再填入它的连接地址和 IPC 密码。');
+      action = connect;
+    } else {
+      title = t('请管理员为你分配 Bot');
+      copy = t('一个 Bot 对应一个 Steam 账号。把你的面板用户名 %s 告诉管理员，分配完成后刷新这里。', `<strong>${esc(S.me.username)}</strong>`);
+      if (info?.quota > info?.used && !info.hosts.length) {
+        title = t('请管理员开放新建 Bot');
+        copy = t('你还有 %d 个新建额度，但管理员还没有开放可以新建 Bot 的 ASF。', info.quota - info.used);
+      }
+      action = `<button class="btn primary" data-act="refresh">${t('刷新')}</button>`;
+    }
+    const steps = [
+      [t('登录面板'), true],
+      ...(S.me.is_admin ? [[t('连接 ASF'), connected]] : []),
+      [t('准备 Steam 账号'), false],
+      [t('挂时长或挂卡'), false],
+    ];
+    const current = steps.findIndex(([, done]) => !done);
+    const body = `<h2>${title}</h2><p>${copy}</p><div class="btn-row">${action}
+      ${create && connected && !info.pending?.length ? `<a class="btn" href="#/connections">${t('已有 Bot？重新测试连接')}</a>` : ''}
+      ${!create && !editConnection && S.features.user_connections ? connect : ''}</div>`;
+    return `<ol class="panel setup-steps">${steps.map(([label, done], i) => `<li class="${done ? 'complete' : ''}" ${i === current ? 'aria-current="step"' : ''}>
+      <span>${done ? ICONS.check : i + 1}</span><div>${i === current ? body : label}</div></li>`).join('')}</ol>`;
+  }
+
+  // what is running right now: playtime tasks, card farming, and games set in asf itself
+  function runningGames(tasks, bots) {
+    const key = (cid, bot, id) => `${cid}|${bot}|${id}`;
+    const items = [], own = [];
+    const taskItems = tasks.filter(activity).map((x) => ({ app_id: x.app_id, name: x.app_name, bot: x.bot, cid: x.connection.id, task: x }));
+    // a stopped game stays in the asf config for a moment
+    const seen = new Set(tasks.filter((x) => activity(x) || Date.now() / 1000 - x.updated_at < 180).map((x) => key(x.connection.id, x.bot, x.app_id)));
+    for (const { connection, b } of bots) {
+      for (const g of b.state === 'farming' ? b.farming.current_games : []) items.push({ ...g, bot: b.name, cid: connection.id, cards: g.cards_remaining });
+      for (const g of b.state === 'idling' ? b.idle_games : []) if (!seen.has(key(connection.id, b.name, g.app_id))) own.push({ ...g, bot: b.name, cid: connection.id });
+    }
+    return [...items, ...taskItems, ...own];
+  }
+
+  function gameTile(g) {
+    const x = g.task;
+    let main, sub;
+    if (!x) {
+      main = g.cards != null ? `<div class="time">${drops(Math.min(g.cards, 8))}${t('剩 %d 张卡', g.cards)}</div>` : '';
+      sub = g.cards != null ? '' : t('ASF 里设置的游戏');
+    } else if (x.status === 'queued') {
+      main = `<div class="time wait">${t('排队中')}</div>`;
+    } else if (x.timing !== 'accruing') {
+      main = `<div class="time wait" title="${esc(x.timing_text)}">${t('等待计时')}</div>`;
+    } else {
+      main = `<div class="time">${fmtDur(x.elapsed_seconds)}</div>${x.unlimited ? '' : `<progress aria-label="${gameName(g.app_id, g.name)}" max="1" value="${Math.min(1, x.progress || 0)}"></progress>`}`;
+      sub = x.unlimited ? '' : `<span class="goal">${t('目标 %s', fmtDur(x.target_seconds))}</span>`;
+    }
+    return `<article class="game">${cover(g.app_id, g.name)}
+      <div class="game-info"><div class="game-name">${tickerName(g.app_id, g.name)}</div>${main}<div class="sub">${meta(sub)}</div></div>
+      ${x ? `<button class="stop" aria-label="${esc(t('停止任务'))} ${gameName(g.app_id, g.name)}" data-act="stop" data-id="${x.id}">${t('停止')}</button>` : ''}</article>`;
+  }
+
+  // where to split a list in two so both columns end at about the same height
+  function splitAt(heights, rest = 0) {
+    const sum = (list) => list.reduce((a, b) => a + b, 0);
+    const gap = (n) => Math.abs(sum(heights.slice(0, n)) - sum(heights.slice(n)) - rest);
+    let cut = 1;
+    for (let k = 2; k <= heights.length; k++) if (gap(k) < gap(cut)) cut = k;
+    return cut;
+  }
+
+  function botButtons(conn, b) {
+    return `<div class="btn-row">${b.needs_input || !b.online ? loginButton(conn.id, b.name, b.required_input) : `<a class="btn sm" href="${startLink(conn.id, b.name)}">${t('挂时长')}</a>`}
+      <button class="btn sm" data-act="idleedit" data-cid="${conn.id}" data-bot="${esc(b.name)}">${t('管理')}</button></div>`;
+  }
+
+  function botState(b, count) {
+    const f = b.farming;
+    const left = [count && t('%d 个游戏', count),
+      f.games_to_farm_count && t('待挂 %d 个游戏', f.games_to_farm_count) + (f.cards_remaining_total != null ? t('，剩余 %d 张卡', f.cards_remaining_total) : '')];
+    return `<div class="account-state">${badge(FARM_KIND[b.state] || 'muted', b.state_text)}${left.filter(Boolean).map((x) => `<span class="muted">${x}</span>`).join('')}</div>`;
+  }
+
   const Overview = {
     async render(root) {
       this.root = root;
-      root.innerHTML = `<div class="boot">${t('正在读取…')}</div>`;
+      this.open = new Set();
+      root.innerHTML = `<div id="home"><div class="boot">${t('正在读取…')}</div></div>`;
+      root.addEventListener('click', async (e) => {
+        const action = e.target.closest('[data-act]')?.dataset.act;
+        if (action === 'refresh') {
+          const button = e.target.closest('button');
+          await busy(button, () => this.refresh());
+        }
+        if (action === 'newbot' && await openNewBotDialog(null)) await this.refresh();
+        if (action === 'more') {
+          const key = e.target.closest('[data-more]').dataset.more;
+          if (!this.open.delete(key)) this.open.add(key);
+          $('#home', root).innerHTML = this.view(this.last);
+          $(`[data-more="${key}"]`, root)?.focus({ preventScroll: true });
+        }
+        if (action === 'stop') {
+          const id = Number(e.target.closest('[data-id]').dataset.id);
+          if (await stopTasks(e.target.closest('button'), this.tasks.filter((x) => x.id === id))) await this.refresh();
+        }
+      });
       await this.refresh();
     },
     async refresh() {
-      let d, np;
-      try { [d, np] = await Promise.all([api('GET', '/api/overview'), api('GET', '/api/now-playing')]); } catch (e) {
-        this.root.innerHTML = `<div class="note err">${esc(errText(e))}</div>`; return;
-      }
-      let demo = null;
-      try { demo = await api('GET', '/api/demo'); } catch (e) { /* optional */ }
-      this.root.innerHTML = this.view(d, np.bots, demo);
-    },
-    view(d, playing, demo) {
-      const dh = demoHtml(demo);
-      const top = head(t('总览'), t('卡牌挂机和游戏时长一览，每 15 秒自动刷新。')) + (dh ? `<div class="overview-demo">${dh}</div>` : '');
-      if (!d.targets.length) {
-        return top + noTargetsHtml(t('先添加你自己运行的 ASF（ArchiSteamFarm）的 IPC 地址。连接成功后，就能在这里管理卡牌挂机和游戏时长。'));
-      }
-      const active = playing.filter((b) => b.active);
-      const c = d.task_counts;
-      const bots = d.farming.flatMap((x) => x.bots);
-      const farmingNow = bots.filter((b) => b.state === 'farming').length;
-      const stats = `<div class="stats">
-        ${STATUS_TABS.map(([k, label]) => `<div class="stat"><div class="num">${c[k] || 0}</div><div class="lbl">${t(label)}</div></div>`).join('')}
-        <div class="stat"><div class="num">${farmingNow}<span class="of"> / ${bots.length}</span></div><div class="lbl">${t('挂卡中的 Bot')}</div></div></div>`;
-      const nowPanel = `<section class="panel"><div class="panel-head"><h2>${t('现在在挂')}</h2><a class="btn sm" href="#/playtime">${t('新建时长任务')}</a></div>
-        ${active.length ? nowPlayingHtml(active, '') : `<p class="muted">${t('现在没有在挂任何游戏。')}</p>`}</section>`;
-
-      const farmRows = d.farming.flatMap((x) => {
-        if (x.error) {
-          return [`<div class="row no-check"><div><div class="title">${esc(x.connection.name)}</div><div class="sub"><span class="tag farm">${t('卡牌挂机')}</span></div></div>
-            <div>${badge('err', t('无法读取'))}</div><div class="sub">${esc(x.error.message)} ${esc(x.error.hint || '')}</div><div></div></div>`];
+      const home = $('#home', this.root);
+      await refreshView(this, home, async () => {
+        const [d, demo] = await Promise.all([api('GET', '/api/overview'), api('GET', '/api/demo').catch(() => null)]);
+        d.demo = demo;
+        if (!d.targets.some(hasBot) && (!S.me.is_admin || d.targets.some((x) => x.enabled && x.status === 'ok'))) {
+          d.info = await api('GET', '/api/bots/mine');
         }
-        return x.bots.map((b) => {
-          const f = b.farming;
-          const cur = f.current_games.length ? f.current_games.map((g) => gameHtml(g.app_id, g.name)).join(sep()) : '—';
-          const prog = f.games_to_farm_count
-            ? `${t('待挂 %d 个游戏', f.games_to_farm_count)}${f.cards_remaining_total != null ? t('，剩余 %d 张卡', f.cards_remaining_total) : ''}${f.time_remaining_seconds != null ? `<br><span class="muted">${t('ASF 估算剩余 %s', fmtDur(f.time_remaining_seconds))}</span>` : ''}`
-            : `<span class="muted">${t('暂无待挂卡游戏')}</span>`;
-          const skip = b.skip.count == null ? t('跳过列表未读取') : t('跳过 %d 个游戏', b.skip.count);
-          return `<div class="row no-check">
-            <div><div class="title">${cur}</div><div class="sub"><span class="tag farm">${t('卡牌挂机')}</span> ${esc(x.connection.name)} · ${esc(b.name)}</div></div>
-            <div>${badge(FARM_KIND[b.state] || 'muted', b.state_text)}</div>
-            <div class="sub">${prog}<br>${esc(skip)}</div>
-            <div></div></div>`;
-        });
+        return d;
+      }, (d) => { this.last = d; this.tasks = d.tasks; S.manyConns = d.targets.length > 1; home.innerHTML = this.view(d); });
+    },
+    fold(key, list, limit) {
+      const open = this.open.has(key) || list.length <= limit;
+      return [open ? list : list.slice(0, limit), list.length <= limit ? ''
+        : `<button class="more" data-act="more" data-more="${key}" aria-expanded="${open}">${open ? t('收起') : t('显示全部 %d 个', list.length)}</button>`];
+    },
+    view(d) {
+      const ready = d.targets.some(hasBot);
+      if (!ready) return head(t('开始使用'), t('做完这几步就能开始挂。')) + `<div class="cols">${setupGuide(d.targets, d.info)}<div>${demoHtml(d.demo)}</div></div>`;
+      const bots = d.farming.flatMap(({ connection, bots }) => bots.map((b) => ({ connection, b })));
+      const online = bots.filter(({ b }) => b.online).length;
+      const alerts = d.farming.map(({ connection, error, missing_bots }) => {
+        if (!error && !missing_bots?.length) return '';
+        const why = error ? esc(errText(error)) : t('ASF 未返回这些 Bot：%s。', esc(missing_bots.join(sep())));
+        return `<div class="note warn"><strong>${esc(connection.name)}</strong> ${why}
+          ${connection.owned && S.features.user_connections ? `<a href="#/connections">${t('检查 ASF 连接')}</a>` : t('请联系管理员。')}</div>`;
+      }).join('');
+      const all = runningGames(d.tasks, bots);
+      const gamesOf = ({ connection, b }) => all.filter((g) => g.cid === connection.id && g.bot === b.name);
+      const rank = (x) => (!x.b.online || x.b.needs_input ? 0 : gamesOf(x).length ? 1 : 2);
+      const sorted = [...bots].sort((a, b) => rank(a) - rank(b));
+      const own = sorted.filter(({ b }) => isMine(b));
+      const friends = sorted.filter(({ b }) => !isMine(b));
+      const busyOwn = own.filter((x) => gamesOf(x).length);
+      const title = head(t('首页'), busyOwn.length ? t('%d 个账号在挂，共 %d 个游戏', busyOwn.length, busyOwn.reduce((n, x) => n + gamesOf(x).length, 0)) : t('现在没有在挂。'),
+        `<div class="btn-row">${online ? `<a class="btn primary" href="#/playtime?new=1">${t('新建时长任务')}</a>` : ''}<button class="btn" data-act="refresh">${t('刷新')}</button></div>`);
+      const [shown, moreOwn] = this.fold('own', own, 8);
+      const limit = own.length === 1 ? 12 : 4;
+      // rough heights, so both columns end at about the same place
+      const heights = shown.map((x) => 1 + 2.4 * Math.ceil(Math.min(gamesOf(x).length, limit) / 4));
+      const mine = shown.map((x) => {
+        const { connection, b } = x;
+        const games = gamesOf(x);
+        const key = `${connection.id}|${b.name}`;
+        const [list, more] = this.fold(key, games, limit);
+        return `<section class="card ${b.needs_input ? 'alert' : ''}"><div class="card-head"><h2>${esc(b.name)}</h2>
+          <span class="muted small">${[S.manyConns && connection.name, b.nickname].filter(Boolean).map(esc).join(sep())}</span>
+          ${botState(b, games.length)}${botButtons(connection, b)}</div>
+          ${games.length ? `<div class="tiles">${list.map((g) => gameTile(g)).join('')}</div>${more}` : ''}</section>`;
       });
-      const list = d.tasks.map((x) => taskRow(x, false)).concat(farmRows);
-      const tasksPanel = `<section class="panel"><div class="panel-head"><h2>${t('任务与挂机状态')}</h2>
-        <div class="btn-row"><a class="btn sm" href="#/farming">${t('卡牌挂机')}</a><a class="btn sm" href="#/playtime">${t('新建时长任务')}</a></div></div>
-        ${list.length ? `<div class="rows">${list.join('')}</div>` : `<div class="empty"><p>${t('还没有任务。')}</p>
-          <a class="btn primary" href="#/playtime">${t('创建第一个游戏时长任务')}</a></div>`}</section>`;
-      return top + stats + nowPanel + tasksPanel;
+      if (!mine.length) mine.push(`<p class="muted">${t('你自己名下还没有账号。')}</p>`);
+      const people = [...new Set(friends.map(({ b }) => b.assigned_to))].sort();
+      const [shownPeople, morePeople] = this.fold('people', people, 8);
+      const tall = shownPeople.map((name) => .7 + 1.7 * friends.filter(({ b }) => b.assigned_to === name).length);
+      const cards = shownPeople.map((name) => `<section class="card"><h3 class="card-head">${esc(name)}</h3><div class="accounts">${friends.filter(({ b }) => b.assigned_to === name).map((x) => {
+        const games = gamesOf(x);
+        return `<div class="account"><div><strong>${esc(x.b.name)}</strong></div>${botState(x.b, games.length > 3 ? 0 : games.length)}${botButtons(x.connection, x.b)}
+          ${games.length ? `<div class="account-games">${gameList(games, `home|${x.connection.id}|${x.b.name}`, '')}</div>` : ''}</div>`;
+      }).join('')}</div></section>`);
+      const aside = friends.length ? `<section class="panel friends"><div class="panel-head"><h2>${t('别的账号')} <span class="muted small">${t('%d / %d 在线', friends.filter(({ b }) => b.online).length, friends.length)}</span></h2>
+          <a class="text-link" href="#/admin">${t('管理分配')}</a></div>
+        ${cards.length > 1 ? `<div class="pair">${cards.join('')}</div>` : cards.join('')}${morePeople}</section>` : '';
+      const rows = tall.reduce((sum, h, i) => sum + (i % 2 ? 0 : Math.max(h, tall[i + 1] || 0)), 0);
+      const cut = splitAt(heights, (d.demo?.enabled ? 3 : 0) + (friends.length ? 1 + rows : 0));
+      return `${title}${alerts}<div class="cols even"><div>${mine.slice(0, cut).join('')}${cut === mine.length ? moreOwn : ''}</div>
+        <div>${demoHtml(d.demo)}${mine.slice(cut).join('')}${cut < mine.length ? moreOwn : ''}${aside}</div></div>`;
     },
   };
 
@@ -453,49 +714,50 @@
     return fields.some((f) => String(f ?? '').toLowerCase().includes(q));
   }
 
-  const openLists = new Set();
-
   function nowPlayingHtml(list, q) {
     const shown = list.filter((b) => matches(q, b.bot, b.connection.name,
       ...b.playtime.flatMap((x) => [x.app_name, x.app_id, x.note]), ...b.farming_games.flatMap((g) => [g.name, g.app_id]),
       ...(b.config_games || []).flatMap((g) => [g.name, g.app_id])));
     if (!shown.length) return `<p class="muted">${q ? t('没有匹配的结果。') : t('还没有可用的 Bot。')}</p>`;
-    return `<div class="bot-grid">${shown.map((b) => {
+    const card = (b) => {
       const key = `${b.connection.id}|${b.bot}`;
       const games = b.playtime.map((x) => ({ name: x.app_name, id: x.app_id,
-        extra: `${x.status === 'queued' ? t('排队中') : `${t('已挂 %s', fmtDur(x.elapsed_seconds))}${x.target_seconds ? ` / ${fmtDur(x.target_seconds)}` : ''}`}${x.timing !== 'accruing' && x.timing_text ? ` · ${x.timing_text}` : ''}${x.owner ? ` · ${t('%s 的任务', x.owner)}` : ''}` }))
+        extra: `${x.status === 'queued' ? t('排队中') : `${t('已挂 %s', fmtDur(x.elapsed_seconds))}${x.target_seconds ? ` / ${fmtDur(x.target_seconds)}` : ''}`}${x.timing !== 'accruing' && x.timing_text ? `${LANG === 'en' ? ', ' : '，'}${x.timing_text}` : ''}${x.owner ? `（${t('%s 的任务', x.owner)}）` : ''}` }))
         .concat((b.config_games || []).map((g) => ({ name: g.name, id: g.app_id, extra: '' })));
-      const preview = games.slice(0, 2).map((g) => esc(g.name || `App ${g.id}`)).join(sep()) + (games.length > 2 ? ' …' : '');
-      const body = games.length
-        ? `<details class="games" data-key="${esc(key)}" ${openLists.has(key) ? 'open' : ''}><summary><span class="count">${games.length}</span>${preview}</summary>
-            <ul class="plain">${games.map((g) => `<li>${gameHtml(g.id, g.name)}${g.extra ? `<div class="muted small">${esc(g.extra)}</div>` : ''}</li>`).join('')}</ul></details>`
-        : `<p class="muted small">${esc(b.error || t('没有挂时长的游戏'))}</p>`;
+      const open = games.length <= 4 || openLists.has(key);
+      const list = `<div class="tiles list">${games.map((g) => `<div class="game">${cover(g.id, g.name)}<div class="game-info"><div class="game-name">${tickerName(g.id, g.name)}</div>${g.extra ? `<div class="sub">${esc(g.extra)}</div>` : ''}</div></div>`).join('')}</div>`;
+      const body = !games.length ? `<p class="muted small">${esc(b.error || t('没有挂时长的游戏'))}</p>`
+        : games.length <= 4 ? list
+          : `<details class="games" data-key="${esc(key)}" ${open ? 'open' : ''}><summary>${t('%d 个游戏', games.length)}</summary>${list}</details>`;
       const farm = b.farming_games.length
-        ? `<div class="small"><span class="tag farm">${t('挂卡')}</span> ${b.farming_games.map((g) => `${gameHtml(g.app_id, g.name)}${g.cards_remaining != null ? ` <span class="muted">${t('剩 %d 张卡', g.cards_remaining)}</span>` : ''}`).join(sep())}</div>` : '';
-      return `<article class="bot"><header><span><span class="name">${esc(b.bot)}${assignedTag(b.assigned_to)}</span><span class="muted small conn">${esc(b.connection.name)}</span></span>
-        ${badge(FARM_KIND[b.state] || 'muted', b.state_text)}</header>${body}${farm}
-        <footer><button class="btn sm" data-act="idleedit" data-cid="${b.connection.id}" data-bot="${esc(b.bot)}">${t('管理')}</button></footer></article>`;
-    }).join('')}</div>`;
+        ? `<div>${t('挂卡')}${LANG === 'en' ? ': ' : '：'}${b.farming_games.map((g) => `${gameName(g.app_id, g.name)} ${drops(g.cards_remaining)}${g.cards_remaining != null ? ` <span class="muted">${t('剩 %d 张卡', g.cards_remaining)}</span>` : ''}`).join(sep())}</div>` : '';
+      return `<article class="bot"><header><span><span class="name">${esc(b.bot)}${assignedTag(b.assigned_to)}</span>${S.manyConns ? `<span class="muted small conn">${esc(b.connection.name)}</span>` : ''}</span></header><div class="bot-info">${badge(FARM_KIND[b.state] || 'muted', b.state_text)}${body}${farm}</div>
+        <footer>${b.needs_input || b.state === 'offline' ? loginButton(b.connection.id, b.bot, b.required_input) : ''}
+          <button class="btn sm" data-act="idleedit" data-cid="${b.connection.id}" data-bot="${esc(b.bot)}">${t('管理')}</button></footer></article>`;
+    };
+    const own = shown.filter(isMine), friends = shown.filter((b) => !isMine(b));
+    const grid = (list) => (list.length ? `<div class="bot-grid">${list.map(card).join('')}</div>` : '');
+    return grid(own) + friendsFold('friends|now', friends.length, grid(friends), q || !own.length);
   }
 
   const ONLINE_STATUS = ['离线', '在线', '忙碌', '离开', '打盹', '想交易', '想玩游戏', '隐身'];
   const TASK_HINT = '删掉带“任务”标记的游戏，会同时停止它的时长任务。';
 
   async function openBotSettings(connectionId, botName) {
+    const view = S.page;
     let d;
     try { d = await api('GET', `/api/bots/settings?connection_id=${connectionId}&bot=${encodeURIComponent(botName)}`); } catch (err) { showError(err); return false; }
+    if (view !== S.page) return false;
     let games = d.games.map((g) => ({ ...g }));
     const m = openModal({
       title: t('管理：%s', botName),
       wide: true,
       body: `<div class="form">
         <div id="spn"></div>
-        ${d.renamable ? `<div class="field"><label for="sr">${t('Bot 名称')}</label>
-          <div class="inline"><input id="sr" type="text" maxlength="32" autocomplete="off" value="${esc(botName)}"><button class="btn sm" data-rename>${t('改名')}</button></div>
-          <div class="help">${t('会在 ASF 里直接改名，Bot 会断开几秒。分配、任务和跳过列表都会保留。')}</div></div>` : ''}
         <div class="field"><label>${t('挂时长的游戏')} <span class="muted small" id="sgc"></span></label><div class="chips" id="sg"></div>
           <div class="inline"><input id="sa" type="text" autocomplete="off" placeholder="${t('App ID 或商店链接，可以一次填多个')}"><button class="btn sm" data-add>${t('添加')}</button></div>
           <div class="help" id="sah">${t(TASK_HINT)}</div></div>
+        <details class="advanced"><summary>${t('在线状态、显示文字与改名')}</summary><div class="form">
         <div class="form-grid">
           <div class="field"><label for="so">${t('在线状态')}</label><select id="so">${ONLINE_STATUS.map((x, i) => `<option value="${i}">${t(x)}</option>`).join('')}</select>
             <div class="help">${t('“离线”时游戏时长照样计算，但 ASF 收不到 Steam 聊天命令。“隐身”适合小号。')}</div></div>
@@ -504,6 +766,10 @@
           <div class="field"><label for="sf">${t('挂卡时显示的文字')}</label><input id="sf" type="text" maxlength="64" placeholder="${t('留空则不显示')}">
             <div class="help">${t('可以用 {0} 表示 App ID，{1} 表示游戏名。')}</div></div>
         </div>
+        ${d.renamable ? `<div class="field"><label for="sr">${t('Bot 名称')}</label>
+          <div class="inline"><input id="sr" type="text" maxlength="32" autocomplete="off" value="${esc(botName)}"><button class="btn sm" data-rename>${t('改名')}</button></div>
+          <div class="help">${t('会在 ASF 里直接改名，Bot 会断开几秒。分配、任务和跳过列表都会保留。')}</div></div>` : ''}
+        </div></details>
         <p class="muted small">${t('保存后会写入 ASF 配置，这个 Bot 会重连几秒；没有改动时不会写入。')}</p></div>`,
       actions: [{ label: t('取消'), value: null }, { label: t('保存'), kind: 'primary', onClick: (btn, close) => busy(btn, () => save(close)) }],
     });
@@ -556,6 +822,7 @@
         try {
           r = await api('POST', '/api/bots/settings', body);
         } catch (err) {
+          if (!m.el.isConnected) return;
           if (err.code === 'confirm_required' && attempt === 0) {
             if (!await confirmBox(t('需要确认'), `<p>${esc(err.message)}</p>${taskList(err.tasks || [])}`, { confirm: t('删除并停止'), danger: true })) return;
             body = build((err.tasks || []).map((x) => x.id));
@@ -759,10 +1026,13 @@
   }
 
   async function openNewBotDialog(assignUsers) {
+    const view = S.page;
     let info;
     try { info = await api('GET', '/api/bots/mine'); } catch (err) { showError(err); return null; }
+    if (view !== S.page) return null;
     if (!info.hosts.length) { toast(S.me.is_admin ? t('请先在“ASF 连接”中添加并启用你的 ASF。') : t('管理员还没有开放新建 Bot。'), 'error'); return null; }
     const left = info.quota < 0 ? null : info.quota - info.used;
+    if (left !== null && left <= 0 && info.pending.length) { toast(t('「%s」还在确认是否创建成功，请过一两分钟再试。', info.pending.join(sep())), 'error'); return null; }
     if (left !== null && left <= 0) { toast(t('你的新建额度（%d 个）已经用完。', info.quota), 'error'); return null; }
     const m = openModal({
       title: t('新建 Bot'),
@@ -770,7 +1040,7 @@
         ${info.hosts.length > 1 ? `<div class="field"><label for="nc">${t('添加到')}</label><select id="nc">${info.hosts.map((h) => `<option value="${h.connection_id}">${esc(h.name)}</option>`).join('')}</select></div>`
           : `<input type="hidden" id="nc" value="${info.hosts[0].connection_id}">`}
         <div class="field"><label for="nn">${t('Bot 名称')}</label><input id="nn" type="text" maxlength="32" autocomplete="off" placeholder="mybot">
-          <div class="help">${t('字母、数字、下划线或短横线。')}</div></div>
+          <div class="help">${t('给这个账号取个好认的名字，例如 mybot。可用英文字母、数字、下划线和短横线。')}</div></div>
         <div class="field"><label>${t('登录方式')}</label><div class="seg">
           <label class="check"><input type="radio" name="nm" value="password" checked> ${t('账号密码')}</label>
           <label class="check"><input type="radio" name="nm" value="qr"> ${t('扫码（不用填密码）')}</label></div>
@@ -790,10 +1060,14 @@
             assign_to: $('#na', m.el) && $('#na', m.el).value ? Number($('#na', m.el).value) : null };
           if (!body.name) { toast(t('请填写 Bot 名称。'), 'error'); return; }
           if (method === 'password' && (!body.steam_login || !body.steam_password)) { toast(t('请填写 Steam 账号名和密码。'), 'error'); return; }
-          try { close(await api('POST', '/api/bots', body)); } catch (err) { showError(err); }
+          try { close(await api('POST', '/api/bots', body)); } catch (err) {
+            showError(err);
+            if (err.code === 'pending') { close(null); if (view === S.page) view.refresh?.(); }
+          }
         }),
       }],
     });
+    $('#nn', m.el).focus();
     const hostOf = () => info.hosts.find((h) => h.connection_id === Number($('#nc', m.el).value)) || info.hosts[0];
     const sync = () => {
       const qrOk = hostOf().qr_supported;
@@ -808,9 +1082,14 @@
     m.el.addEventListener('change', sync);
     sync();
     const r = await m.done;
-    if (!r) return null;
-    if (!r.loaded) {
-      openModal({ title: t('已写入 ASF'), body: `<div class="note warn">${t('Bot「%s」的配置已写入 ASF，但 ASF 没有自动加载它。可能是 ASF 以 --no-config-watch 启动，请让管理员重启 ASF。', esc(r.bot))}</div>` });
+    if (!r || view !== S.page) return null;
+    if (r.login_error || !r.loaded) {
+      const message = r.login_error
+        ? t('Bot「%s」已创建，但还没登录成功。', esc(r.bot)) + ' ' + esc(errText(r.login_error))
+        : t('Bot「%s」的配置已写入 ASF，但 ASF 没有自动加载它。可能是 ASF 以 --no-config-watch 启动，请让管理员重启 ASF。', esc(r.bot));
+      const next = await openModal({ title: t('已写入 ASF'), body: `<div class="note warn">${message}</div>`,
+        actions: [{ label: t('关闭'), value: null }, { label: t('继续登录'), kind: 'primary', value: true }] }).done;
+      if (next) await openLoginDialog(r.connection_id, r.bot, { mode: r.method });
     } else if (r.method === 'qr') {
       await openLoginDialog(r.connection_id, r.bot, { mode: 'qr', started: true });
     } else if (r.needs_input) {
@@ -837,7 +1116,7 @@
       ['勾选框', '勾选多个 Bot 后，可以一起启动或停止挂卡。'],
     ],
     playtime: [
-      ['检查并开始', '先显示确认信息，确认后立即开始挂。游戏可以一次填多个；时长两项都填 0 表示一直挂，直到你手动停止。'],
+      ['预览任务', '检查游戏、账号和目标时长。确认后才会创建任务。'],
       ['管理', '直接增删这个 Bot 挂时长的游戏，设置在线状态和好友看到的自定义文字（都保存在 ASF 配置里）。'],
       ['新建 Bot', '在 ASF 里添加一个 Steam 账号，可以扫码或用账号密码登录（需要管理员给你额度）。'],
       ['停止', '结束这个任务。停止后不能继续，需要的话重新建一个。'],
@@ -852,25 +1131,42 @@
     ],
   };
 
-  function taskRow(x, withCheck, selected) {
-    const active = x.status === 'running' || x.status === 'queued';
+  function taskRow(x, selected, grouped) {
+    const active = activity(x);
+    const waiting = x.status === 'running' && (x.timing === 'pending' || x.timing === 'paused');
     const pct = Math.min(1, x.progress || 0);
     const timing = x.timing_text ? `<div class="sub">${esc(x.timing_text)}</div>` : '';
-    const end = x.stop_reason_text ? `<div class="sub">${esc(x.stop_reason_text)}${x.finished_at ? ' · ' + fmtTime(x.finished_at) : ''}</div>` : '';
+    const end = x.stop_reason_text ? `<div class="sub">${esc(x.stop_reason_text)}${x.finished_at ? ` ${fmtTime(x.finished_at)}` : ''}</div>` : '';
     const err = x.last_error ? `<div class="err-line ${active ? 'warn' : ''}">${esc(x.last_error)}</div>` : '';
     const note = x.note ? `<div class="sub">${t('备注：%s', esc(x.note))}</div>` : '';
-    const check = withCheck
-      ? `<div>${active ? `<input type="checkbox" aria-label="${t('选择任务')}" data-sel="${x.id}" ${selected ? 'checked' : ''}>` : ''}</div>` : '';
-    return `<div class="row ${withCheck ? '' : 'no-check'}">${check}
-      <div><div class="title">${gameHtml(x.app_id, x.app_name)}</div>
-        <div class="sub"><span class="tag play">${t('游戏时长')}</span> ${esc(x.connection.name)} · ${esc(x.bot)}${x.owner ? ` · <span class="tag owner">${esc(t('%s 的任务', x.owner))}</span>` : ''}</div>${note}</div>
-      <div>${badge(TASK_KIND[x.status] || 'muted', x.status_text)}${timing}${end}</div>
+    const check = `<div>${active ? `<input type="checkbox" aria-label="${t('选择任务')}" data-sel="${x.id}" ${selected ? 'checked' : ''}>` : ''}</div>`;
+    return `<div class="row">${check}
+      <div class="game-cell">${cover(x.app_id, x.app_name)}<div><div class="title">${tickerName(x.app_id, x.app_name)}</div>
+        <div class="sub">${meta(!grouped && esc(x.bot), !grouped && S.manyConns && esc(x.connection.name), x.app_name && `App ${x.app_id}`, x.owner && esc(t('%s 的任务', x.owner)))}</div>${note}</div></div>
+      <div>${waiting ? badge('warn', t('等待计时')) : badge(TASK_KIND[x.status] || 'muted', x.status_text)}${timing}${end}</div>
       <div>${x.unlimited
-        ? `<div class="sub"><strong>${t('已挂 %s', fmtDur(x.elapsed_seconds))}</strong> · ${t('一直挂，直到手动停止')}</div>`
-        : `<progress max="1" value="${pct}" class="${x.status === 'completed' ? 'done' : ''}"></progress>
-        <div class="sub">${t('已挂 %s / 目标 %s', fmtDur(x.elapsed_seconds), fmtDur(x.target_seconds))}${active ? ` · ${t('剩余 %s', fmtDur(x.remaining_seconds))}` : ''}</div>`}
-        <div class="sub">${t('更新于 %s', fmtTime(x.updated_at))}</div></div>
-      <div>${withCheck && active ? `<button class="btn sm danger" data-act="stop" data-id="${x.id}">${t('停止')}</button>` : ''}</div>${err}</div>`;
+        ? `<div class="time">${fmtDur(x.elapsed_seconds)}</div><div class="sub">${t('一直挂，直到手动停止')}</div>`
+        : `<div class="time">${fmtDur(x.elapsed_seconds)}</div>
+        <progress aria-label="${esc(x.app_name || x.app_id)}" max="1" value="${pct}"></progress>
+        <div class="sub">${meta(t('目标 %s', fmtDur(x.target_seconds)), active && t('剩余 %s', fmtDur(x.remaining_seconds)))}</div>`}</div>
+      <div>${active ? `<button class="btn sm danger" aria-label="${esc(t('停止任务'))} ${esc(x.app_name || x.app_id)}" data-act="stop" data-id="${x.id}">${t('停止')}</button>`
+        : !x.owner ? `<a class="btn sm" href="${startLink(x.connection.id, x.bot)}&app=${x.app_id}&min=${Math.round((x.target_seconds || 0) / 60)}">${t('再挂一次')}</a>` : ''}</div>${err}</div>`;
+  }
+
+  async function stopTasks(btn, ts) {
+    if (!ts.length) return false;
+    const ok = await confirmBox(ts.length > 1 ? t('停止 %d 个任务', ts.length) : t('停止任务'), `<ul>${ts.map((x) =>
+      `<li>${gameHtml(x.app_id, x.app_name)}${meta(esc(x.bot), S.manyConns && esc(x.connection.name), t('已挂 %s', fmtDur(x.elapsed_seconds)))}</li>`).join('')}</ul>
+      <p class="muted">${t('已挂的时长会保留在记录里。若之前暂停了挂卡，可在“卡牌挂机”里重新启动。')}</p>`,
+    { confirm: t('停止'), danger: true });
+    if (!ok) return false;
+    await busy(btn, async () => {
+      try {
+        const r = await api('POST', '/api/playtime/tasks/stop', { ids: ts.map((x) => x.id) });
+        if (r.results.some((x) => !x.ok)) openModal({ title: t('停止结果'), body: resultsHtml(r.results) }); else toast(t('已停止。'), 'ok');
+      } catch (err) { showError(err); }
+    });
+    return true;
   }
 
   const Farming = {
@@ -878,9 +1174,10 @@
     data: null,
     async render(root) {
       this.root = root;
-      root.innerHTML = `${head(t('卡牌挂机'), t('ASF 会自动“玩”还有集换式卡牌可掉落的游戏，直到卡牌掉完。'), `<button class="btn" id="reload">${t('刷新')}</button>`)}
-        ${helpBox(HELP.farming)}
-        <div id="list"><div class="boot">${t('正在从 ASF 读取状态…')}</div></div><div id="batch"></div>`;
+      root.innerHTML = `${head(t('卡牌挂机'), t('ASF 会自动“玩”还有集换式卡牌可掉落的游戏，直到卡牌掉完。'), `<div class="btn-row"><div id="newbotbtn"></div><button class="btn sm" id="reload">${t('刷新')}</button></div>`)}
+        <div id="list"><div class="boot">${t('正在从 ASF 读取状态…')}</div></div><div id="batch"></div>
+        ${helpBox(HELP.farming)}`;
+      renderNewBotButton(this);
       $('#reload').addEventListener('click', (e) => busy(e.target, () => this.refresh(false, true)));
       root.addEventListener('click', (e) => this.onClick(e));
       root.addEventListener('change', (e) => {
@@ -892,15 +1189,14 @@
       await this.refresh();
     },
     async refresh(auto, force) {
-      let d;
-      try { d = await api('GET', `/api/farming${force ? '?refresh=1' : ''}`); } catch (e) {
-        $('#list', this.root).innerHTML = `<div class="note err">${esc(errText(e))}</div>`; return;
-      }
-      this.data = d.connections;
-      const valid = new Set(this.data.flatMap((c) => c.bots.map((b) => `${c.connection.id}|${b.name}`)));
-      for (const k of [...this.sel]) if (!valid.has(k)) this.sel.delete(k);
-      $('#list', this.root).innerHTML = this.view();
-      this.renderBatch();
+      const list = $('#list', this.root);
+      await refreshView(this, list, () => api('GET', `/api/farming${force ? '?refresh=1' : ''}`), (d) => {
+        this.data = d.connections;
+        const valid = new Set(this.data.flatMap((c) => c.bots.map((b) => `${c.connection.id}|${b.name}`)));
+        for (const k of [...this.sel]) if (!valid.has(k)) this.sel.delete(k);
+        list.innerHTML = this.view();
+        this.renderBatch();
+      });
     },
     find(key) {
       const [cid, name] = [Number(key.split('|')[0]), key.slice(key.indexOf('|') + 1)];
@@ -908,17 +1204,19 @@
       return c ? { conn: c.connection, bot: c.bots.find((b) => b.name === name) } : {};
     },
     view() {
-      if (!this.data.length) return noTargetsHtml(t('添加连接后，这里会显示该 ASF 下的 Bot。'));
+      if (!this.data.length) return noTargetsHtml();
       return this.data.map((c) => {
         const h = `<div class="panel-head"><h2>${esc(c.connection.name)}</h2>
           ${c.bots.length > 1 ? `<button class="btn sm" data-act="skip" data-cid="${c.connection.id}">${t('这里全部 Bot 的跳过列表')}</button>` : ''}</div>`;
-        if (c.error) return `<section class="panel">${h}<div class="note err">${esc(c.error.message)} ${esc(c.error.hint || '')}</div></section>`;
-        if (!c.bots.length) return `<section class="panel">${h}<div class="note">${c.connection.owned
-          ? t('这个连接下还没有可管理的 Bot（已分配给其他用户的 Bot 不在这里显示）。若刚在 ASF 中添加了 Bot，请到“ASF 连接”重新测试。')
-          : t('暂时没有可用的 Bot。')}</div></section>`;
+        if (c.error) return `<section class="panel">${h}<div class="note err">${esc(errText(c.error))}</div>
+          ${c.connection.owned && S.features.user_connections ? `<a class="btn" href="#/connections">${t('检查 ASF 连接')}</a>` : ''}</section>`;
+        if (!c.bots.length) return `<section class="panel">${h}<p class="muted">${t('暂时没有可用的 Bot。')}</p>
+          <a class="btn" href="#/">${t('查看下一步')}</a></section>`;
         const missing = c.missing_bots && c.missing_bots.length
           ? `<div class="note warn">${t('ASF 未返回这些 Bot：%s。', esc(c.missing_bots.join(sep())))}${c.connection.owned ? t('请到“ASF 连接”重新测试以刷新列表。') : t('请联系管理员。')}</div>` : '';
-        return `<section class="panel">${h}${missing}<div class="bot-grid">${c.bots.map((b) => this.botCard(c.connection, b)).join('')}</div></section>`;
+        const own = c.bots.filter(isMine), friends = c.bots.filter((b) => !isMine(b));
+        const grid = (list) => (list.length ? `<div class="bot-grid ${list.length > 1 ? 'two' : ''}">${list.map((b) => this.botCard(c.connection, b)).join('')}</div>` : '');
+        return `<section class="panel">${h}${missing}${grid(own)}${friendsFold(`friends|${c.connection.id}`, friends.length, grid(friends), !own.length)}</section>`;
       }).join('');
     },
     botCard(conn, b) {
@@ -926,8 +1224,8 @@
       const f = b.farming;
       const k = esc(key);
       const cur = f.current_games.length
-        ? f.current_games.map((g) => `${gameHtml(g.app_id, g.name)}${g.cards_remaining != null ? ` · ${t('剩 %d 张卡', g.cards_remaining)}` : ''}`).join('<br>') : '—';
-      const btns = [];
+        ? f.current_games.map((g) => `${gameName(g.app_id, g.name)}${g.cards_remaining != null ? ` <span class="muted">${t('剩 %d 张卡', g.cards_remaining)}</span>` : ''}`).join('<br>') : '';
+      const btns = [], more = [];
       if (b.playtime.managed) {
         btns.push(b.playtime.resume_after
           ? `<button class="btn sm" data-act="farm_stop" data-key="${k}">${t('改为：结束后不挂卡')}</button>`
@@ -939,29 +1237,31 @@
           btns.push(`<button class="btn sm" data-act="farm_pause_temp" data-key="${k}">${t('暂停一段时间')}</button>`);
         }
       }
-      btns.push(`<button class="btn sm" data-act="skip" data-cid="${conn.id}" data-bot="${esc(b.name)}">${t('跳过列表')}${b.skip.count != null ? ` · ${b.skip.count}` : ''}</button>`);
-      if (b.online || b.keep_running) btns.push(`<button class="btn sm" data-act="idleedit" data-cid="${conn.id}" data-bot="${esc(b.name)}">${t('管理挂时长')}</button>`);
+      more.push(`<button class="btn sm" data-act="skip" data-cid="${conn.id}" data-bot="${esc(b.name)}">${t('跳过列表')}${b.skip.count ? `（${b.skip.count}）` : ''}</button>`);
+      if (b.online || b.keep_running) more.push(`<button class="btn sm" data-act="idleedit" data-cid="${conn.id}" data-bot="${esc(b.name)}">${t('管理挂时长')}</button>`);
       if (b.needs_input || !b.online) {
-        btns.push(`<button class="btn sm${b.needs_input ? ' primary' : ''}" data-act="login" data-key="${k}">${t('登录 Steam')}</button>`);
+        btns.push(`<button class="btn sm primary" data-act="login" data-key="${k}">${t('登录 Steam')}</button>`);
       }
       if (!b.online && !b.keep_running) btns.push(`<button class="btn sm" data-act="bot_start" data-key="${k}">${t('启动 Bot')}</button>`);
-      if ((b.online || b.keep_running) && !b.playtime.managed) btns.push(`<button class="btn sm ghost danger" data-act="bot_stop" data-key="${k}">${t('停止 Bot')}</button>`);
-      if (b.deletable) btns.push(`<button class="btn sm ghost danger" data-act="delbot" data-key="${k}">${t('删除 Bot')}</button>`);
+      if ((b.online || b.keep_running) && !b.playtime.managed) more.push(`<button class="btn sm ghost danger" data-act="bot_stop" data-key="${k}">${t('停止 Bot')}</button>`);
+      if (b.deletable) more.push(`<button class="btn sm ghost danger" data-act="delbot" data-key="${k}">${t('删除 Bot')}</button>`);
       const pt = b.playtime.managed
         ? `<div class="note">${t('有 %d 个游戏时长任务正在使用这个 Bot，挂卡已暂停。', b.playtime.playtime_tasks)}${b.playtime.resume_after ? t('任务全部结束后会继续挂卡。') : t('任务全部结束后不会挂卡。')}</div>` : '';
+      const facts = [];
+      if (cur) facts.push([t('当前挂卡'), cur]);
+      if (f.games_to_farm_count) facts.push([t('待挂卡'), `${drops(f.cards_remaining_total)}${t('%d 个游戏', f.games_to_farm_count)}${f.cards_remaining_total != null ? t('，剩余 %d 张卡', f.cards_remaining_total) : ''}`]);
+      if (f.time_remaining_seconds) facts.push([t('预计剩余'), `${fmtDur(f.time_remaining_seconds)} <span class="muted small">${t('（ASF 估算）')}</span>`]);
+      if (b.idle_games?.length) facts.push([t('挂时长'), gameList(b.idle_games, `idle|${key}`)]);
       return `<article class="bot">
         <header><label class="check"><input type="checkbox" data-sel="${k}" ${this.sel.has(key) ? 'checked' : ''} aria-label="${esc(b.name)}">
           <span><span class="name">${esc(b.name)}${assignedTag(b.assigned_to)}</span>${b.nickname ? `<span class="muted small conn">${esc(b.nickname)}</span>` : ''}</span></label>
-          ${badge(FARM_KIND[b.state] || 'muted', b.state_text)}</header>
-        <dl>
-          <dt>${t('在线状态')}</dt><dd>${b.online ? t('在线') : (b.keep_running ? t('正在连接') : t('离线'))}</dd>
-          <dt>${t('当前挂卡')}</dt><dd>${cur}</dd>
-          <dt>${t('待挂卡')}</dt><dd>${f.games_to_farm_count ? `${t('%d 个游戏', f.games_to_farm_count)}${f.cards_remaining_total != null ? ` · ${t('共剩 %d 张卡', f.cards_remaining_total)}` : ''}` : t('无')}</dd>
-          ${f.time_remaining_seconds != null ? `<dt>${t('预计剩余')}</dt><dd>${fmtDur(f.time_remaining_seconds)} <span class="muted small">${t('（ASF 估算）')}</span></dd>` : ''}
-          ${(b.idle_games || []).length ? `<dt>${t('挂时长')}</dt><dd>${b.idle_games.map((g) => gameHtml(g.app_id, g.name)).join(sep())}</dd>` : ''}
-          <dt>${t('跳过列表')}</dt><dd>${b.skip.count == null ? `<span class="muted">${t('未读取')}</span>` : `${t('%d 个游戏', b.skip.count)} <span class="muted small">${fmtTime(b.skip.checked_at)}</span>`}</dd>
-        </dl>${b.needs_input ? `<div class="note warn">${t('这个 Bot 需要重新登录，请点下面的“登录 Steam”。')}</div>` : ''}${pt}
-        <footer>${btns.join('')}</footer></article>`;
+          </header>
+        <div class="bot-info">${badge(FARM_KIND[b.state] || 'muted', !b.online && b.keep_running && !b.needs_input ? t('正在连接') : b.state_text)}
+        ${facts.length ? `<dl>${facts.map(([k2, v]) => `<dt>${k2}</dt><dd>${v}</dd>`).join('')}</dl>` : ''}
+        ${b.needs_input ? `<div class="note warn">${t('这个 Bot 需要重新登录，请点“登录 Steam”。')}</div>` : ''}${pt}</div>
+        <footer>${btns.join('')}
+        <details class="advanced" data-key="farm|${k}" ${openLists.has(`farm|${key}`) ? 'open' : ''}><summary>${t('更多操作')}</summary>
+          <div class="btn-row">${more.join('')}</div></details></footer></article>`;
     },
     renderBatch() {
       const el = $('#batch', this.root);
@@ -976,6 +1276,13 @@
       if (!b) return;
       const act = b.dataset.act;
       if (act === 'idleedit') return;
+      if (act === 'newbot') {
+        if (await openNewBotDialog(null) && S.page === this) {
+          renderNewBotButton(this);
+          await this.refresh(false, true);
+        }
+        return;
+      }
       if (act === 'clear') { this.sel.clear(); $$('[data-sel]', this.root).forEach((x) => { x.checked = false; }); this.renderBatch(); return; }
       if (act === 'skip') { await openSkip(Number(b.dataset.cid), b.dataset.bot || null); this.refresh(); return; }
       if (act === 'batch') { await this.batch(b, b.dataset.op); return; }
@@ -1007,6 +1314,7 @@
               ? t('跳过 %d 个游戏：%s', apps.length, apps.slice(0, 8).map((a) => gameHtml(a.app_id, a.name)).join(sep()) + (apps.length > 8 ? ' …' : ''))
               : t('不跳过任何游戏');
           } catch (err) { skipText = t('（未能读取跳过列表）'); }
+          if (this !== S.page) return;
           ok = await confirmBox(t('启动挂卡'), `<p>${t('为 %s 启动经典卡牌挂机。', who)}</p><p class="muted">${skipText}</p>
             <p class="muted">${t('ASF 会依次挂有剩余卡牌的游戏，并自动处理掉卡。')}</p>`, { confirm: t('启动挂卡') });
         }
@@ -1044,8 +1352,8 @@
       const items = [...this.sel].map((k) => this.find(k)).filter((x) => x.bot);
       const verb = op === 'farm_start' ? t('启动挂卡') : t('停止挂卡');
       const list = items.map(({ conn, bot }) => `<li>${esc(conn.name)} / <strong>${esc(bot.name)}</strong>
-        <span class="muted">— ${esc(bot.state_text)}${op === 'farm_start' ? ` · ${bot.skip.count == null ? t('跳过列表未读取') : t('跳过 %d 个游戏', bot.skip.count)}` : ''}</span></li>`).join('');
-      const ok = await confirmBox(`${verb} · ${items.length}`, `<ul>${list}</ul>
+        <span class="muted">${esc(bot.state_text)}${op === 'farm_start' ? ` ${bot.skip.count == null ? t('跳过列表未读取') : t('跳过 %d 个游戏', bot.skip.count)}` : ''}</span></li>`).join('');
+      const ok = await confirmBox(`${verb}（${items.length}）`, `<ul>${list}</ul>
         <p class="muted">${t('正在执行游戏时长任务的 Bot 不会立即改变挂卡状态，只记录任务结束后的去向。')}</p>`,
         { confirm: `${verb}（${items.length}）`, danger: op === 'farm_stop' });
       if (!ok) return;
@@ -1131,22 +1439,51 @@
     await m.done;
   }
 
-  const GAMES_HINT = '每个游戏会建一个任务，使用相同的时长和备注。';
+  const GAMES_HINT = '可一次添加多个游戏，用空格、逗号或换行隔开。';
+  const durations = [0, 60, 120, 240];
+
+  function durationPicker(defaultMinutes) {
+    const custom = !durations.includes(defaultMinutes);
+    const labels = [t('不限时长'), t('1 小时'), t('2 小时'), t('4 小时')];
+    return `<fieldset class="duration"><legend>${t('目标时长')}</legend>
+      <div class="presets">${[...durations, -1].map((v, i) => `<label>
+        <input type="radio" name="duration" value="${v}" ${(v < 0 ? custom : defaultMinutes === v) ? 'checked' : ''}>
+        <span>${labels[i] || t('自定义')}</span></label>`).join('')}</div>
+      <div class="inline" id="custom-time" ${custom ? '' : 'hidden'}>
+        <input id="th" type="number" inputmode="numeric" min="0" max="99999" value="${Math.floor(defaultMinutes / 60)}" aria-label="${t('小时')}"> ${t('小时')}
+        <input id="tm" type="number" inputmode="numeric" min="0" max="59" value="${defaultMinutes % 60}" aria-label="${t('分钟')}"> ${t('分钟')}
+      </div>
+      <div class="help" id="duration-hint"></div>
+    </fieldset>`;
+  }
 
   const Playtime = {
     sel: new Set(),
     filter: '',
+    who: 'mine',
     async render(root) {
       this.root = root;
+      this.unfolded = new Set();
       this.key = newKey();
-      let conns = [];
-      try {
-        conns = (await api('GET', '/api/targets')).targets.filter((x) => x.enabled && x.bots.length)
-          .map((x) => ({ id: x.connection_id, name: x.name, status: x.status, status_text: x.status_text, bots: x.bots, assigned: x.assigned || {} }));
-      } catch (e) { showError(e); }
-      this.conns = conns;
-      const defMin = S.prefs && S.prefs.default_minutes != null ? S.prefs.default_minutes : 0;
-      root.innerHTML = `${head(t('游戏时长'), t('让 ASF 以“正在游戏”状态挂指定游戏。可以一直挂，也可以设定时长，到时自动停止。'))}
+      root.innerHTML = `<div class="boot">${t('正在读取…')}</div>`;
+      const filter = this.params.get('status');
+      if (STATUS_TABS.some(([k]) => k === filter)) this.filter = filter;
+      const { targets } = await api('GET', '/api/targets');
+      if (this !== S.page) return;
+      this.conns = targets.filter(hasBot).map((x) => ({ ...x, id: x.connection_id }));
+      S.manyConns = targets.length > 1;
+      const ready = this.conns.length > 0;
+      const newTask = ready ? `<button id="new-task" class="btn primary" aria-controls="formp" aria-expanded="false">${ICONS.plus}${t('新建任务')}</button>` : '';
+      root.innerHTML = `${head(t('游戏时长'), t('任务开始后可以关闭网页。计时以面板估算为准。'), newTask)}
+        <div class="cols"><div><div id="formp" hidden></div>
+        <section class="panel" id="task-panel">
+          <div class="panel-head"><h2 tabindex="-1">${t('我的任务')}</h2>
+            <div class="search"><input id="q" type="search" placeholder="${t('搜索游戏名、App ID、Bot 或备注')}" aria-label="${t('搜索')}"></div></div>
+          <div id="who"></div><div class="tabs" id="tabs"></div><div id="bar" class="btn-row"></div>
+          <div id="tasks"><div class="boot">${t('正在读取…')}</div></div>
+        </section></div>
+        <div><section class="panel" ${ready ? '' : 'hidden'}><div class="panel-head"><h2>${t('现在在挂')}</h2><div id="newbotbtn"></div></div>
+          <div id="nowp"><div class="boot">${t('正在读取…')}</div></div></section>
         <details class="note help-box"><summary>${t('工作方式')}</summary><ul>
           <li>${t('游戏会写入这个 Bot 的 ASF 配置（GamesPlayedWhileIdle），ASF 重启或面板停机后照常挂。')}</li>
           <li>${t('ASF 会先挂卡，卡挂完后才挂这些游戏。想马上挂时长，可以在添加时选择“先暂停挂卡”。')}</li>
@@ -1154,17 +1491,23 @@
           <li>${t('任务结束时，面板只从配置里删掉它自己加的游戏，你在 ASF 里自己配的游戏不会动。')}</li>
           <li>${t('“已挂时长”是面板估算的时间，不是 Steam 显示的时长。')}</li>
           <li>${t('单个 Bot 最多 32 个游戏（Steam 限制），多出的任务会排队。账号必须拥有这个游戏。')}</li></ul></details>
-        ${helpBox(HELP.playtime)}
-        <div class="search"><input id="q" type="search" placeholder="${t('搜索游戏名、App ID、Bot 或备注')}" aria-label="${t('搜索')}"></div>
-        <section class="panel"><div class="panel-head"><h2>${t('现在在挂')}</h2><div id="newbotbtn"></div></div><div id="nowp"><div class="boot">${t('正在读取…')}</div></div></section>
-        <section class="panel" id="formp"></section>
-        <section class="panel"><div class="panel-head"><h2>${t('我的任务')}</h2><div class="btn-row" id="bar"></div></div>
-          <div class="tabs" id="tabs"></div><div id="tasks"><div class="boot">${t('正在读取…')}</div></div></section>`;
-      this.renderForm(defMin);
+        ${helpBox(HELP.playtime)}</div></div>`;
+      if (ready) {
+        this.renderForm(this.params.has('min') ? Number(this.params.get('min')) || 0 : S.prefs?.default_minutes ?? 0);
+        $('#new-task', root).addEventListener('click', () => this.toggleForm(true, true));
+        if (this.params.has('new')) this.toggleForm(true);
+        renderNewBotButton(this);
+      } else {
+        const info = await api('GET', '/api/bots/mine');
+        if (this !== S.page) return;
+        $('#formp', root).innerHTML = setupGuide(targets, info);
+        $('#formp', root).hidden = false;
+      }
       this.query = '';
       $('#q', root).addEventListener('input', (e) => { this.query = e.target.value.trim().toLowerCase(); this.renderLists(); });
       root.addEventListener('click', (e) => this.onClick(e));
       root.addEventListener('change', (e) => {
+        if (e.target.name === 'who') { this.who = e.target.value; this.sel.clear(); this.refreshTasks(); return; }
         const cb = e.target.closest('#tasks [data-sel]');
         if (!cb) return;
         if (cb.checked) this.sel.add(Number(cb.dataset.sel)); else this.sel.delete(Number(cb.dataset.sel));
@@ -1172,57 +1515,67 @@
       });
       await this.refresh();
     },
-    async renderNewBotButton() {
-      const slot = $('#newbotbtn', this.root);
-      if (!slot) return;
-      try {
-        const info = await api('GET', '/api/bots/mine');
-        const left = info.quota < 0 ? null : info.quota - info.used;
-        let html = '';
-        if (left === null || left > 0) {
-          if (info.hosts.length) html = `<button class="btn sm primary" data-act="newbot">${t('新建 Bot')}${left !== null ? ` · ${left}` : ''}</button>`;
-          else if (left !== null) html = `<span class="muted small">${t('你还有 %d 个新建额度，但管理员还没有开放可以新建 Bot 的 ASF。', left)}</span>`;
-        }
-        if (slot.innerHTML !== html) slot.innerHTML = html;
-      } catch (err) { /* keep what's there */ }
+    toggleForm(open, focus = false) {
+      this.formOpened = open;
+      if (!open) $('#task-panel', this.root).hidden = false;
+      const button = $('#new-task', this.root);
+      button.hidden = open;
+      button.setAttribute('aria-expanded', String(open));
+      $('#formp', this.root).hidden = !open;
+      if (focus) (open ? $('#tg', this.root) : button).focus();
     },
     renderForm(defMin) {
       const p = $('#formp', this.root);
-      if (!this.conns.length) {
-        p.innerHTML = noTargetsHtml(t('游戏时长任务要指定在哪个 ASF 的哪个 Bot 上运行。'));
-        return;
-      }
-      const defConn = (S.prefs && this.conns.find((c) => c.id === S.prefs.default_connection_id)) || this.conns[0];
-      p.innerHTML = `<div class="panel-head"><h2>${t('新建任务')}</h2></div>
+      const cid = Number(this.params.get('cid'));
+      const defConn = this.conns.find((c) => c.id === cid) || this.conns.find((c) => c.id === S.prefs?.default_connection_id) || this.conns[0];
+      p.innerHTML = `<section class="panel task-form">
+        <div class="panel-head"><h2>${t('新建时长任务')}</h2><button class="btn sm ghost" id="close-task">${t('收起')}</button></div>
         <form class="form" id="tf" novalidate>
           <div class="form-grid">
-            <div class="field"><label for="tc">${t('ASF 连接')}</label><select id="tc">${this.conns.map((c) =>
+            <div class="field" ${this.conns.length === 1 ? 'hidden' : ''}><label for="tc">${t('ASF 连接')}</label><select id="tc">${this.conns.map((c) =>
               `<option value="${c.id}" ${c.id === defConn.id ? 'selected' : ''}>${esc(c.name)}${c.status !== 'ok' ? `（${esc(c.status_text)}）` : ''}</option>`).join('')}</select></div>
-            <div class="field"><label for="tb">Bot</label><select id="tb"></select><div class="help" id="tbh"></div></div>
+            <div class="field"><label for="tb">${t('使用哪个 Steam 账号？')}</label><select id="tb" aria-describedby="tbh"></select></div>
           </div>
-          <div class="field"><label for="tg">${t('游戏')}</label><textarea id="tg" rows="2" maxlength="4000" autocomplete="off"
-              placeholder="${t('App ID 或 Steam 商店链接，可以一次填多个，例如：730, 440, 570')}"></textarea>
-            <div class="help" id="tgh">${t(GAMES_HINT)}</div></div>
-          <div class="form-grid">
-            <div class="field"><label>${t('目标时长')}</label><div class="inline">
-              <input id="th" type="number" min="0" max="99999" value="${Math.floor(defMin / 60)}" aria-label="${t('小时')}"> ${t('小时')}
-              <input id="tm" type="number" min="0" max="59" value="${defMin % 60}" aria-label="${t('分钟')}"> ${t('分钟')}</div>
-              <div class="help">${t('两项都填 0 表示一直挂，直到手动停止。')}</div></div>
-            <div class="field"><label for="tn">${t('备注（可选）')}</label><input id="tn" type="text" maxlength="200"></div>
-          </div>
-          <div class="btn-row"><button class="btn primary" type="submit">${t('检查并开始')}</button></div>
-        </form>`;
+          <div id="tbh" aria-live="polite"></div>
+          <div class="field"><label for="tg">${t('Steam 商店链接或游戏编号（App ID）')}</label>
+            <textarea id="tg" rows="2" maxlength="4000" autocomplete="off" spellcheck="false" aria-describedby="tgh" required
+              placeholder="https://store.steampowered.com/app/730/"></textarea>
+            <div class="help" id="tgh" aria-live="polite">${t(GAMES_HINT)}</div>
+            <details class="inline-help"><summary>${t('在哪里找到游戏编号？')}</summary>
+              <p>${t('打开游戏的 Steam 商店页面，复制网址粘贴到上方。也可以只填 /app/ 后的数字。')}</p>
+              <code>store.steampowered.com/app/<strong>730</strong>/</code>
+            </details></div>
+          ${durationPicker(defMin)}
+          <details class="inline-help"><summary>${t('备注（可选）')}</summary>
+            <input id="tn" type="text" maxlength="200" aria-label="${t('备注')}"></details>
+          <div id="task-error" class="note err" role="alert" hidden></div>
+          <div class="btn-row"><button class="btn primary" type="submit">${t('预览任务')}</button><span class="muted small">${t('下一步确认后才会开始。')}</span></div>
+        </form></section>`;
+      $('#close-task', p).addEventListener('click', () => this.toggleForm(false, true));
       const fillBots = () => {
-        const c = this.conns.find((x) => x.id === Number($('#tc').value));
-        const bots = c ? c.bots : [];
-        $('#tb').innerHTML = bots.length ? bots.map((b) => `<option value="${esc(b)}">${esc(b)}${c.assigned[b] ? ` → ${esc(c.assigned[b])}` : ''}</option>`).join('') : `<option value="">${t('（没有 Bot）')}</option>`;
-        $('#tbh').textContent = c && c.status !== 'ok' ? t('该连接当前状态：%s', c.status_text) : '';
+        const c = this.conns.find((x) => x.id === Number($('#tc', p).value));
+        $('#tb', p).innerHTML = c.bots.map((b) => `<option value="${esc(b)}">${esc(b)}${c.assigned?.[b] ? `（${esc(c.assigned[b])}）` : ''}</option>`).join('');
+        if (c.id === cid && c.bots.includes(this.params.get('bot'))) $('#tb', p).value = this.params.get('bot');
+        this.botHint();
       };
-      $('#tc').addEventListener('change', fillBots);
+      $('#tc', p).addEventListener('change', fillBots);
+      $('#tb', p).addEventListener('change', () => this.botHint());
       fillBots();
+      const updateDuration = () => {
+        const preset = Number($('[name="duration"]:checked', p).value);
+        $('#custom-time', p).hidden = preset !== -1;
+        $('#duration-hint', p).textContent = preset === 0 ? t('持续运行，直到你在任务列表里手动停止。') : t('累计到目标时长后自动停止。');
+      };
+      $$('[name="duration"]', p).forEach((input) => input.addEventListener('change', updateDuration));
+      updateDuration();
+      $('#tf', p).addEventListener('input', (e) => {
+        $('#task-error', p).hidden = true;
+        e.target.removeAttribute('aria-invalid');
+      });
       let timer = null, seq = 0;
       $('#tg').addEventListener('input', () => {
         clearTimeout(timer);
+        const my = ++seq;
         const h = $('#tgh'), v = $('#tg').value.trim();
         if (!v) { h.className = 'help'; h.textContent = t(GAMES_HINT); return; }
         const { ids, bad } = parseMany(v);
@@ -1232,70 +1585,158 @@
         if (ids.length !== 1) { h.textContent = t('识别到 %d 个游戏：%s', ids.length, ids.join(', ')); return; }
         const id = ids[0];
         h.textContent = `App ID ${id}`;
-        const my = ++seq;
         timer = setTimeout(async () => {
+          if (this !== S.page) return;
           try {
             const r = await api('GET', `/api/apps/resolve?q=${encodeURIComponent(String(id))}`);
-            if (my === seq) h.textContent = r.name ? `App ID ${id} · ${r.name}` : t('App ID %d（未查到名称，以 App ID 为准）', id);
+            if (my === seq && this === S.page && $('#tg', p).value.trim() === v) {
+              h.textContent = r.name ? `${r.name}（App ID ${id}）` : t('App ID %d（未查到名称，以 App ID 为准）', id);
+            }
           } catch (e) { /* optional */ }
         }, 450);
       });
+      if (parseAppId(this.params.get('app'))) {
+        $('#tg', p).value = this.params.get('app');
+        $('#tg', p).dispatchEvent(new Event('input'));
+      }
       $('#tf').addEventListener('submit', (e) => { e.preventDefault(); this.submit($('button[type=submit]', e.target)); });
     },
-    async submit(btn) {
-      const body = {
-        connection_id: Number($('#tc').value), bot: $('#tb').value, games: [$('#tg').value.trim()],
-        hours: Number($('#th').value || 0), minutes: Number($('#tm').value || 0),
-      };
-      if (!body.bot) { toast(t('请选择 Bot。'), 'error'); return; }
-      const parsed = parseMany(body.games[0]);
-      if (!parsed.ids.length || parsed.bad.length) { toast(t('请填写有效的 App ID 或商店链接。'), 'error'); return; }
-      if (parsed.ids.length > 31) { toast(t('一次最多添加 31 个游戏。'), 'error'); return; }
-      if (!Number.isInteger(body.hours) || !Number.isInteger(body.minutes) || body.hours < 0 || body.minutes < 0 || body.minutes > 59) {
-        toast(t('时长格式不正确：分钟需在 0–59 之间。'), 'error'); return;
+    botHint() {
+      if (!this.conns.length) return;
+      const cid = Number($('#tc', this.root).value), name = $('#tb', this.root).value;
+      const c = this.conns.find((x) => x.id === cid);
+      const b = this.playing?.find((x) => x.connection.id === cid && x.bot === name);
+      let html = '';
+      if (b?.needs_input || b?.state === 'offline') {
+        html = `${t('登录后才能挂时长或挂卡。')} ${loginButton(cid, name, b.required_input)}`;
+      } else if (b?.error || c.status !== 'ok') {
+        html = b?.error ? esc(b.error) : t('该连接当前状态：%s', esc(c.status_text));
+      } else if (b?.state === 'occupied') {
+        html = t('退出其他设备上正在运行的游戏后再试。');
       }
-      let pv;
-      this.pauseFarming = false;
-      await busy(btn, async () => { try { pv = await api('POST', '/api/playtime/preview', body); } catch (e) { showError(e); } });
-      if (!pv) return;
-      if (!pv.new_count) { toast(t('这些游戏在这个 Bot 上都已经在挂了。'), 'error'); return; }
-      const note = $('#tn').value.trim();
+      const hint = $('#tbh', this.root);
+      hint.innerHTML = html ? `<div class="note warn">${html}</div>` : '';
+    },
+    async submit(btn) {
+      const form = $('#tf', this.root);
+      const fail = (message, id) => {
+        const error = $('#task-error', form);
+        error.textContent = message;
+        error.hidden = false;
+        if (id) {
+          $(id, form).setAttribute('aria-invalid', 'true');
+          $(id, form).focus();
+        }
+      };
+      const parsed = parseMany($('#tg', form).value);
+      if (!parsed.ids.length || parsed.bad.length) return fail(t('请填写有效的 App ID 或商店链接。'), '#tg');
+      if (parsed.ids.length > 31) return fail(t('一次最多添加 31 个游戏。'), '#tg');
+      const preset = Number($('[name="duration"]:checked', form).value);
+      const body = {
+        connection_id: Number($('#tc', form).value), bot: $('#tb', form).value, games: parsed.ids.map(String),
+        hours: preset < 0 ? Number($('#th', form).value) : Math.floor(preset / 60),
+        minutes: preset < 0 ? Number($('#tm', form).value) : preset % 60,
+      };
+      if (!body.bot) return fail(t('请选择 Bot。'), '#tb');
+      if (preset < 0) {
+        if (!$('#th', form).validity.valid) return fail(t('小时请填 0 到 99999 之间的整数。'), '#th');
+        if (!$('#tm', form).validity.valid) return fail(t('分钟需在 0–59 之间。'), '#tm');
+        if (!body.hours && !body.minutes) return fail(t('请设置至少 1 分钟，或选择“不限时长”。'), '#tm');
+      }
+      const note = $('#tn', form).value.trim();
+      let pv, pauseFarming = false;
+      $('#task-error', form).hidden = true;
+      await busy(btn, async () => {
+        form.inert = true;
+        try { pv = await api('POST', '/api/playtime/preview', body); }
+        catch (e) { fail(errText(e)); }
+        finally { form.inert = false; }
+      });
+      if (!pv || this !== S.page) return;
+      btn.focus({ preventScroll: true });
+      if (!pv.new_count) return fail(t('这些游戏在这个 Bot 上都已经在挂了。'), '#tg');
       const effects = [t('游戏会写入这个 Bot 的 ASF 配置，写入时 Bot 会重连几秒。')];
       if (pv.other_running) effects.push(t('这个 Bot 已有 %d 个时长任务在运行，会一起挂。', pv.other_running));
       if (pv.queued_count) effects.push(t('单个 Bot 最多同时挂 31 个游戏，有 %d 个会排队，有空位后自动开始。', pv.queued_count));
       effects.push(t('账号需要拥有这个游戏，否则 Steam 不会记录挂机。'));
       const ok = await confirmBox(t('确认开始游戏时长任务'), `<dl class="kv">
           <dt>${t('ASF 连接')}</dt><dd>${esc(pv.connection.name)}</dd><dt>Bot</dt><dd>${esc(pv.bot)}</dd>
-          <dt>${t('游戏')} · ${pv.new_count}</dt><dd><ul class="plain">${pv.items.map((i) => `<li>${gameHtml(i.app_id, i.app_name)}${i.duplicate ? ` <span class="tag">${t('已在挂，跳过')}</span>` : ''}</li>`).join('')}</ul></dd>
+          <dt>${t('游戏')}</dt><dd><ul class="plain">${pv.items.map((i) => `<li>${gameHtml(i.app_id, i.app_name)}${i.duplicate ? ` <span class="tag">${t('已在挂，跳过')}</span>` : ''}</li>`).join('')}</ul></dd>
           <dt>${t('目标时长')}</dt><dd>${targetText(pv.target_seconds)}</dd>
           ${note ? `<dt>${t('备注')}</dt><dd>${esc(note)}</dd>` : ''}</dl>
         ${pv.cards_pending ? `<div class="note warn"><strong>${t('这个 Bot 还有卡牌没挂完。')}</strong> ${t('ASF 默认先挂卡，挂完后才开始挂这些游戏。')}
           <label class="check"><input type="checkbox" id="pf"> ${t('先暂停挂卡，现在就开始挂时长（ASF 重启后会恢复挂卡）')}</label></div>` : ''}
-        <div class="note"><ul>${effects.map((x) => `<li>${x}</li>`).join('')}</ul></div>`, { confirm: t('开始任务'), onConfirm: (el) => { const c = $('#pf', el); this.pauseFarming = !!(c && c.checked); } });
+        <div class="note"><ul>${effects.map((x) => `<li>${x}</li>`).join('')}</ul></div>`, { confirm: t('开始任务'), onConfirm: (el) => { const c = $('#pf', el); pauseFarming = !!c?.checked; } });
       if (!ok) return;
       await busy(btn, async () => {
         try {
-          const r = await api('POST', '/api/playtime/tasks', { ...body, note: note || null, request_key: this.key, pause_farming: this.pauseFarming === true });
+          const r = await api('POST', '/api/playtime/tasks', { ...body, note: note || null, request_key: this.key, pause_farming: pauseFarming });
+          if (this !== S.page) return;
           this.key = newKey();
+          this.filter = '';
+          this.query = '';
+          $('#q', this.root).value = '';
+          this.sel.clear();
+          this.toggleForm(false);
+          $('#task-panel', this.root).hidden = false;
+          $('#task-panel h2', this.root).focus();
           $('#tg').value = ''; $('#tn').value = ''; $('#tgh').className = 'help'; $('#tgh').textContent = t(GAMES_HINT);
-          toast(r.skipped.length ? t('已开始 %d 个任务，跳过 %d 个已在挂的游戏。', r.tasks.length, r.skipped.length) : t('已开始 %d 个任务。', r.tasks.length), 'ok');
-        } catch (e) { showError(e); }
+          if (r.pause_farming && !r.pause_farming.ok) {
+            toast(t('已创建 %d 个任务，但未能确认暂停挂卡。', r.tasks.length) + ' ' + errText(r.pause_farming.error), 'error', 10000);
+          } else {
+            toast(r.skipped.length ? t('已创建 %d 个任务，跳过 %d 个重复游戏。', r.tasks.length, r.skipped.length) : t('已创建 %d 个任务。', r.tasks.length), 'ok');
+          }
+        } catch (e) { fail(errText(e)); }
       });
       await this.refresh();
     },
-    async refresh() {
-      this.renderNewBotButton();
-      let d, np;
+    async refresh(auto = false) {
+      if (this !== S.page) return;
+      if (this.conns.length && (!auto || !this.playingRequest)) this.refreshPlaying();
+      await this.refreshTasks();
+    },
+    async refreshTasks() {
+      const path = `/api/playtime/tasks?status=${this.filter}&who=${this.who}`;
+      await refreshView(this, $('#tasks', this.root), () => api('GET', path), (d) => this.renderTasks(d));
+    },
+    // Bot status can require multiple ASF calls. A filter change only needs the task list.
+    async refreshPlaying() {
+      const request = Symbol();
+      this.playingRequest = request;
+      const current = () => this === S.page && this.playingRequest === request;
       try {
-        [d, np] = await Promise.all([api('GET', `/api/playtime/tasks${this.filter ? `?status=${this.filter}` : ''}`), api('GET', '/api/now-playing')]);
+        const { bots } = await api('GET', '/api/now-playing');
+        if (!current()) return;
+        this.playing = bots;
+        this.playingError = null;
+        this.botHint();
       } catch (e) {
-        $('#tasks', this.root).innerHTML = `<div class="note err">${esc(errText(e))}</div>`; return;
+        if (!current()) return;
+        this.playingError = errText(e);
+      } finally {
+        if (current()) {
+          this.playingRequest = null;
+          this.renderPlaying();
+        }
       }
+    },
+    renderPlaying() {
+      if (!this.playingError && !this.playing) return;
+      $('#nowp', this.root).innerHTML = this.playingError
+        ? `<div class="note warn">${esc(this.playingError)}</div>` : nowPlayingHtml(this.playing, this.query);
+    },
+    renderTasks(d) {
       this.tasks = d.tasks;
-      this.playing = np.bots;
       const c = d.counts;
-      const tabs = [['', '全部', Object.values(c).reduce((a, b) => a + b, 0)]].concat(STATUS_TABS.map(([k, label]) => [k, label, c[k]]));
-      $('#tabs', this.root).innerHTML = tabs.map(([k, label, n]) => `<button data-act="filter" data-f="${k}" class="${k === this.filter ? 'active' : ''}">${t(label)}<span class="n">${n || 0}</span></button>`).join('');
+      const total = Object.values(c).reduce((a, b) => a + b, 0);
+      if (this.conns.length && this.formOpened == null) this.toggleForm(!total && !this.filter);
+      $('#task-panel', this.root).hidden = !total && (!this.conns.length || this.formOpened);
+      $('#q', this.root).hidden = !total && !this.query;
+      const others = d.others ? Object.values(d.others).reduce((a, b) => a + b, 0) : 0;
+      if (others) $('#task-panel', this.root).hidden = false;
+      $('#who', this.root).innerHTML = others ? `<div class="presets who">${[['mine', t('我的')], ['others', t('别的')]].map(([k, label]) => `<label><input type="radio" name="who" value="${k}" ${k === this.who ? 'checked' : ''}><span>${label}</span></label>`).join('')}</div>` : '';
+      const tabs = [['', '全部', total]].concat(STATUS_TABS.map(([k, label]) => [k, label, c[k]]));
+      $('#tabs', this.root).innerHTML = tabs.map(([k, label, n]) => `<button data-act="filter" data-f="${k}" aria-pressed="${k === this.filter}" class="${k === this.filter ? 'active' : ''}">${t(label)}<span class="n">${n || 0}</span></button>`).join('');
       const activeIds = new Set(d.tasks.filter((x) => x.status === 'running' || x.status === 'queued').map((x) => x.id));
       for (const id of [...this.sel]) if (!activeIds.has(id)) this.sel.delete(id);
       this.renderLists();
@@ -1303,10 +1744,25 @@
     },
     renderLists() {
       const q = this.query;
-      $('#nowp', this.root).innerHTML = nowPlayingHtml(this.playing || [], q);
+      this.renderPlaying();
       const tasks = (this.tasks || []).filter((x) => matches(q, x.app_name, x.app_id, x.bot, x.note, x.connection.name));
-      $('#tasks', this.root).innerHTML = tasks.length ? `<div class="rows">${tasks.map((x) => taskRow(x, true, this.sel.has(x.id))).join('')}</div>`
-        : `<div class="empty"><p>${q ? t('没有匹配的任务。') : t('这里还没有任务。')}</p></div>`;
+      const groups = new Map();
+      for (const x of tasks) {
+        const key = `${x.connection.id}|${x.bot}`;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(x);
+      }
+      const many = groups.size > 1;
+      const html = [...groups].map(([key, list]) => {
+        const limit = many ? 5 : 10;
+        const all = q || list.length <= limit || this.unfolded.has(key);
+        const running = list.filter(activity).length;
+        return `<section class="${many ? 'card' : ''}">${many ? `<h3 class="card-head">${esc(list[0].bot)} <span class="muted">${meta(S.manyConns && esc(list[0].connection.name), esc(list[0].owner), running && t('%d 个进行中', running))}</span></h3>` : ''}
+          <div class="rows">${(all ? list : list.slice(0, limit)).map((x) => taskRow(x, this.sel.has(x.id), many)).join('')}</div>
+          ${all ? '' : `<button class="more" data-act="all" data-group="${esc(key)}">${t('显示全部 %d 个', list.length)}</button>`}</section>`;
+      }).join('');
+      $('#tasks', this.root).innerHTML = tasks.length ? html
+        : `<div class="empty"><p>${q || this.filter ? t('没有匹配的任务。') : t('创建任务后，可以在这里查看进度或停止任务。')}</p></div>`;
     },
     renderBar() {
       $('#bar', this.root).innerHTML = this.sel.size
@@ -1316,26 +1772,21 @@
       const b = e.target.closest('[data-act]');
       if (!b) return;
       const act = b.dataset.act;
-      if (act === 'filter') { this.filter = b.dataset.f; this.sel.clear(); await this.refresh(); return; }
-      if (act === 'newbot') { if (await openNewBotDialog(null)) route(); return; }
-      if (act === 'clear') { this.sel.clear(); await this.refresh(); return; }
+      if (act === 'all') { this.unfolded.add(b.dataset.group); this.renderLists(); return; }
+      if (act === 'filter') {
+        this.filter = b.dataset.f;
+        this.sel.clear();
+        await this.refreshTasks();
+        if (S.page === this && document.activeElement === document.body) $('#tabs .active', this.root)?.focus({ preventScroll: true });
+        return;
+      }
+      if (act === 'refresh') { await route(); return; }
+      if (act === 'newbot') { if (await openNewBotDialog(null) && S.page === this) route(); return; }
+      if (act === 'clear') { this.sel.clear(); this.renderLists(); this.renderBar(); return; }
       if (act === 'stop' || act === 'stopsel') {
         const ids = act === 'stop' ? [Number(b.dataset.id)] : [...this.sel];
-        const ts = this.tasks.filter((x) => ids.includes(x.id));
-        if (!ts.length) return;
-        const ok = await confirmBox(ts.length > 1 ? t('停止 %d 个任务', ts.length) : t('停止任务'), `<ul>${ts.map((x) =>
-          `<li>${gameHtml(x.app_id, x.app_name)} — ${esc(x.connection.name)} / ${esc(x.bot)} · ${t('已挂 %s', fmtDur(x.elapsed_seconds))} / ${targetText(x.target_seconds)}</li>`).join('')}</ul>
-          <p class="muted">${t('停止后不能继续，只能新建任务。如果这是该 Bot 的最后一个时长任务，Bot 会恢复到任务开始前的挂卡状态。')}</p>`,
-        { confirm: t('停止'), danger: true });
-        if (!ok) return;
-        await busy(b, async () => {
-          try {
-            const r = await api('POST', '/api/playtime/tasks/stop', { ids: ts.map((x) => x.id) });
-            const bad = r.results.filter((x) => !x.ok);
-            if (bad.length) openModal({ title: t('停止结果'), body: resultsHtml(r.results) }); else toast(t('已停止。'), 'ok');
-            this.sel.clear();
-          } catch (err) { showError(err); }
-        });
+        if (!await stopTasks(b, this.tasks.filter((x) => ids.includes(x.id)))) return;
+        this.sel.clear();
         await this.refresh();
       }
     },
@@ -1345,8 +1796,8 @@
     async render(root) {
       this.root = root;
       root.innerHTML = `${head(t('ASF 连接'), t('浏览器不会直接访问你的 ASF：所有请求都由本网站服务器发出，地址和 IPC 密码加密保存在服务器上。'))}
-        ${helpBox(HELP.connections)}
-        <section class="panel"><div class="panel-head"><h2>${t('添加连接')}</h2></div>
+        <div class="cols even"><div id="clist"><div class="boot">${t('正在读取…')}</div></div>
+        <div><details class="panel add-connection" id="add-connection"><summary>${ICONS.plus}${t('添加连接')}</summary>
         <form class="form" id="cf" novalidate>
           <div class="form-grid">
             <div class="field"><label for="cn">${t('连接名称')}</label><input id="cn" type="text" maxlength="40" placeholder="${t('例如：家里的 ASF')}" required></div>
@@ -1360,35 +1811,41 @@
             <li>${t('建议通过带 HTTPS 证书的反向代理（如 Nginx、Caddy）对外提供 IPC。')}</li>
             <li>${t('IPC 密码拥有该 ASF 的完整管理权限。本网站只会执行固定的操作，不会转发任意命令。')}</li>
             <li>${t('密码连续输错几次后，ASF 会临时封禁来源 IP。')}</li></ul></details>
-          <div class="btn-row"><button class="btn primary" type="submit">${t('保存并测试')}</button></div></form></section>
-        <div id="clist"><div class="boot">${t('正在读取…')}</div></div>`;
+          <div class="btn-row"><button class="btn primary" type="submit">${t('保存并测试')}</button></div></form></details>
+        ${helpBox(HELP.connections)}</div></div>`;
       $('#cf').addEventListener('submit', (e) => { e.preventDefault(); this.create($('button[type=submit]', e.target)); });
       root.addEventListener('click', (e) => this.onClick(e));
       await this.refresh();
     },
     async refresh() {
-      let d;
-      try { d = await api('GET', '/api/connections'); } catch (e) { $('#clist', this.root).innerHTML = `<div class="note err">${esc(errText(e))}</div>`; return; }
-      this.list = d.connections;
-      $('#clist', this.root).innerHTML = this.list.length ? this.list.map((c) => this.card(c)).join('')
-        : `<div class="panel empty"><p>${t('还没有连接。填写 ASF 地址和 IPC 密码，保存后会自动测试。')}</p></div>`;
+      if (this !== S.page) return;
+      const list = $('#clist', this.root);
+      await refreshView(this, list, () => api('GET', '/api/connections'), (d) => {
+        if (!this.list || !d.connections.length) $('#add-connection', this.root).open = !d.connections.length;
+        this.list = d.connections;
+        list.innerHTML = this.list.map((c) => this.card(c)).join('');
+      });
     },
     card(c) {
       return `<section class="panel"><div class="panel-head"><div><h2>${esc(c.name)}</h2>
-          <div class="muted small">${esc(c.address_hint)} · ${c.has_password ? t('已设置 IPC 密码') : t('未设置 IPC 密码')}</div></div>
+          <div class="muted small">${meta(esc(c.address_hint), c.has_password ? t('已设置 IPC 密码') : t('未设置 IPC 密码'))}</div></div>
           ${badge(CONN_KIND[c.status] || 'err', c.status_text)}</div>
         ${c.status_message ? `<div class="note ${c.status === 'ok' ? '' : 'err'}">${esc(c.status_message)}</div>` : ''}
         <dl class="kv"><dt>${t('ASF 版本')}</dt><dd>${esc(c.asf_version || '—')}</dd>
-          <dt>Bot</dt><dd>${c.bots.length ? c.bots.map((b) => `<span class="tag">${esc(b)}${c.assigned && c.assigned[b] ? ` → ${esc(c.assigned[b])}` : ''}</span>`).join(' ') : `<span class="muted">${t('无')}</span>`}
-            ${c.assigned && Object.keys(c.assigned).length ? `<div class="muted small">${t('“→ 用户名”表示已分配给该用户，可在“管理 → Bot 分配”收回。')}</div>` : ''}</dd>
+          <dt>Bot</dt><dd>${c.bots.length ? c.bots.map((b) => `${esc(b)}${c.assigned && c.assigned[b] ? `<span class="muted">（${esc(c.assigned[b])}）</span>` : ''}`).join(sep()) : `<span class="muted">${t('无')}</span>`}
+            ${c.assigned && Object.keys(c.assigned).length ? `<div class="muted small">${t('括号里是使用这个 Bot 的用户，可在“后台管理”里收回。')}</div>` : ''}</dd>
           <dt>${t('进行中的时长任务')}</dt><dd>${c.active_tasks}</dd>
-          <dt>${t('最近测试')}</dt><dd>${fmtTime(c.last_tested_at)}${c.last_ok_at ? ` · ${t('最近一次正常：%s', fmtTime(c.last_ok_at))}` : ''}</dd></dl>
-        <div class="btn-row">
-          ${c.enabled ? `<button class="btn sm" data-act="test" data-id="${c.id}">${t('重新测试')}</button>` : ''}
+          <dt>${t('最近测试')}</dt><dd>${fmtTime(c.last_tested_at)}${c.last_ok_at && c.last_ok_at !== c.last_tested_at ? ` ${t('最近一次正常：%s', fmtTime(c.last_ok_at))}` : ''}</dd></dl>
+        <div class="btn-row conn-actions">
+          ${c.enabled && c.status === 'ok' ? `<a href="#/" class="btn sm primary">${c.bots.length ? t('查看 Steam 账号') : t('查看下一步')}</a>` : ''}
+          ${c.enabled ? `<button class="btn sm" data-act="test" data-id="${c.id}">${t('重新测试')}</button>` : `<button class="btn sm primary" data-act="enable" data-id="${c.id}">${t('重新启用')}</button>`}
           <button class="btn sm" data-act="edit" data-id="${c.id}">${t('编辑')}</button>
-          ${c.enabled ? `<button class="btn sm" data-act="disable" data-id="${c.id}">${t('断开')}</button>` : `<button class="btn sm primary" data-act="enable" data-id="${c.id}">${t('重新启用')}</button>`}
+        </div>
+        <details class="advanced" data-key="conn|${c.id}" ${openLists.has(`conn|${c.id}`) ? 'open' : ''}><summary>${t('更多操作')}</summary><div class="btn-row">
           ${S.me.is_admin ? `<button class="btn sm" data-act="userbots" data-id="${c.id}">${c.allow_user_bots ? t('不再允许朋友新建 Bot') : t('允许朋友在这里新建 Bot')}</button>` : ''}
-          <button class="btn sm ghost danger" data-act="delete" data-id="${c.id}">${t('删除')}</button></div></section>`;
+          ${c.enabled ? `<button class="btn sm" data-act="disable" data-id="${c.id}">${t('断开')}</button>` : ''}
+          <button class="btn sm ghost danger" data-act="delete" data-id="${c.id}">${t('删除')}</button>
+        </div></details></section>`;
     },
     async create(btn) {
       const body = { name: $('#cn').value.trim(), address: $('#ca').value.trim(), ipc_password: $('#cp').value || null };
@@ -1396,7 +1853,10 @@
       await busy(btn, async () => {
         try {
           const r = await api('POST', '/api/connections', body);
-          $('#cf').reset();
+          if (this !== S.page) return;
+          $('#cf', this.root).reset();
+          $('#add-connection', this.root).open = false;
+          window.scrollTo(0, 0);
           const c = r.connection;
           toast(c.status === 'ok' ? t('连接成功，发现 %d 个 Bot。', c.bots.length) : t('已保存，但测试未通过：%s', c.status_text), c.status === 'ok' ? 'ok' : 'error', 6000);
         } catch (e) { showError(e); }
@@ -1406,7 +1866,7 @@
     async onClick(e) {
       const b = e.target.closest('[data-act]');
       if (!b) return;
-      const c = this.list.find((x) => x.id === Number(b.dataset.id));
+      const c = this.list?.find((x) => x.id === Number(b.dataset.id));
       if (!c) return;
       const act = b.dataset.act;
       if (act === 'userbots') {
@@ -1504,9 +1964,10 @@
       this.root = root;
       let conns = [];
       try { conns = (await api('GET', '/api/targets')).targets.map((x) => ({ id: x.connection_id, name: x.name })); } catch (e) { /* ignore */ }
+      if (this !== S.page) return;
       const p = S.prefs || { default_minutes: 0, default_connection_id: null };
-      root.innerHTML = `${head(t('设置'), t('你的网站账户、登录设备和默认值。'))}
-        <section class="panel"><div class="panel-head"><div><h2>${t('账户')}</h2><div class="muted small">${esc(S.me.username)}${S.me.is_admin ? ` · ${t('管理员')}` : ''}</div></div>
+      root.innerHTML = `${head(t('设置'), t('你的网站账户、登录设备和默认值。'))}<div class="cols even"><div>
+        <section class="panel"><div class="panel-head"><div><h2>${t('账户')}</h2><div class="muted small">${esc(S.me.username)}${S.me.is_admin ? `（${t('管理员')}）` : ''}</div></div>
           <button class="btn sm danger" data-logout>${t('退出登录')}</button></div></section>
         <section class="panel"><div class="panel-head"><h2>${t('界面语言')}</h2></div>${langSwitch()}</section>
         <section class="panel"><div class="panel-head"><h2>${t('默认值')}</h2></div><form class="form" id="pf">
@@ -1524,9 +1985,9 @@
             <div class="field"><label for="w0">${t('当前密码')}</label><input id="w0" type="password" autocomplete="current-password" maxlength="128"></div>
             <div class="field"><label for="w1">${t('新密码')}</label><input id="w1" type="password" autocomplete="new-password" maxlength="128"><div class="help">${t('至少 10 个字符。')}</div></div>
             <div class="field"><label for="w2">${t('确认新密码')}</label><input id="w2" type="password" autocomplete="new-password" maxlength="128"></div>
-          </div><div class="btn-row"><button class="btn primary" type="submit">${t('修改密码')}</button><span class="muted small">${t('修改后，其他设备上的登录会退出。')}</span></div></form></section>
+          </div><div class="btn-row"><button class="btn primary" type="submit">${t('修改密码')}</button><span class="muted small">${t('修改后，其他设备上的登录会退出。')}</span></div></form></section></div><div>
         <section class="panel"><div class="panel-head"><h2>${t('登录设备')}</h2><button class="btn sm" id="ro">${t('退出其他所有设备')}</button></div><div id="sess"></div></section>
-        <section class="panel"><div class="panel-head"><h2>${t('我的操作记录')}</h2></div><div id="act"></div></section>`;
+        <section class="panel"><div class="panel-head"><h2>${t('我的操作记录')}</h2></div><div id="act"></div></section></div></div>`;
       $('#pf').addEventListener('submit', async (e) => {
         e.preventDefault();
         const mins = Number($('#ph').value || 0) * 60 + Number($('#pm').value || 0);
@@ -1578,32 +2039,43 @@
 
   const Admin = {
     admin: true,
-    tab: 'invites',
+    tab: 'bots',
     async render(root) {
       this.root = root;
       root.innerHTML = `${head(t('后台管理'), t('这里不显示任何用户的 IPC 地址、IPC 密码或 Steam 信息。'))}
-        <div class="tabs" id="atabs">${[['invites', '邀请码'], ['users', '用户'], ['bots', 'Bot 分配'], ['health', '服务状态'], ['audit', '安全审计']].map(([k, label]) =>
+        <div class="tabs" id="atabs">${[['bots', 'Bot 分配'], ['users', '用户'], ['invites', '邀请码'], ['health', '服务状态'], ['audit', '安全审计']].map(([k, label]) =>
           `<button data-tab="${k}">${t(label)}</button>`).join('')}</div><div id="apane"></div>`;
+      root.addEventListener('change', (e) => {
+        const sel = e.target.closest('[data-assign]');
+        if (!sel) return;
+        const save = $('[data-act=assign]', sel.closest('tr'));
+        save.disabled = [...sel.options].find((o) => o.defaultSelected)?.value === sel.value || (!sel.value && ![...sel.options].some((o) => o.defaultSelected));
+        save.classList.toggle('primary', !save.disabled);
+      });
       $('#atabs').addEventListener('click', (e) => { const b = e.target.closest('[data-tab]'); if (b) { this.tab = b.dataset.tab; this.show(); } });
       $('#apane').addEventListener('click', (e) => this.onClick(e));
       await this.show();
     },
     async refresh() { if (this.tab === 'health') await this.show(); },
     async show() {
-      $$('#atabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === this.tab));
-      const pane = $('#apane');
-      try {
-        if (this.tab === 'invites') pane.innerHTML = this.invites((await api('GET', '/api/admin/invites')).invites);
-        else if (this.tab === 'users') pane.innerHTML = this.users((await api('GET', '/api/admin/users')).users);
-        else if (this.tab === 'bots') { this.botData = await api('GET', '/api/admin/bots'); pane.innerHTML = this.bots(this.botData); }
-        else if (this.tab === 'health') pane.innerHTML = this.health(await api('GET', '/api/admin/health'));
-        else pane.innerHTML = this.audit((await api('GET', '/api/admin/audit')).items);
-      } catch (e) { pane.innerHTML = `<div class="note err">${esc(errText(e))}</div>`; }
-      const f = $('#if', pane);
-      if (f) f.addEventListener('submit', (e) => { e.preventDefault(); this.createInvite($('button[type=submit]', f)); });
+      if (this !== S.page) return;
+      const tab = this.tab;
+      $$('#atabs button', this.root).forEach((b) => {
+        b.classList.toggle('active', b.dataset.tab === tab);
+        b.setAttribute('aria-pressed', String(b.dataset.tab === tab));
+      });
+      const pane = $('#apane', this.root);
+      await refreshView(this, pane, () => api('GET', `/api/admin/${tab}`), (data) => {
+        if (tab === 'bots') this.botData = data;
+        if (tab === 'users' || tab === 'invites') pane.innerHTML = this[tab](data[tab]);
+        else if (tab === 'audit') pane.innerHTML = this.audit(data.items);
+        else pane.innerHTML = this[tab](data);
+        const f = $('#if', pane);
+        if (f) f.addEventListener('submit', (e) => { e.preventDefault(); this.createInvite($('button[type=submit]', f)); });
+      });
     },
     invites(list) {
-      return `<section class="panel"><div class="panel-head"><h2>${t('创建邀请码')}</h2></div><form class="form" id="if">
+      return `<div class="cols even"><section class="panel"><div class="panel-head"><h2>${t('创建邀请码')}</h2></div><form class="form" id="if">
         <div class="form-grid">
           <div class="field"><label for="iu">${t('可使用次数')}</label><input id="iu" type="number" min="1" max="100" value="1"><div class="help">${t('1 表示一次性，注册成功后立即失效。')}</div></div>
           <div class="field"><label for="ie">${t('有效期')}</label><select id="ie"><option value="24">${t('%d 天', 1)}</option><option value="72" selected>${t('%d 天', 3)}</option>
@@ -1619,7 +2091,7 @@
           <td>${badge(i.status === 'active' ? 'ok' : i.status === 'revoked' ? 'err' : 'muted', i.status_text)}</td>
           <td>${i.uses} / ${i.max_uses}</td><td>${i.bot_quota || '—'}</td><td>${esc(i.used_by.join(sep()) || '—')}</td><td>${fmtDate(i.expires_at)}</td>
           <td>${esc(i.note || '')}</td><td>${i.status === 'active' ? `<button class="btn sm ghost danger" data-act="revoke" data-id="${i.id}">${t('撤销')}</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="8" class="muted">${t('还没有邀请码。')}</td></tr>`}
-        </tbody></table></div><p class="muted small">${t('出于安全原因，数据库只保存邀请码的摘要，列表只显示末尾几位。')}</p></section>`;
+        </tbody></table></div><p class="muted small">${t('出于安全原因，数据库只保存邀请码的摘要，列表只显示末尾几位。')}</p></section></div>`;
     },
     async createInvite(btn) {
       const body = { max_uses: Number($('#iu').value), expires_in_hours: Number($('#ie').value), bot_quota: Number($('#iq').value || 0), note: $('#in').value.trim() || null };
@@ -1649,7 +2121,7 @@
       return `<section class="panel"><div class="panel-head"><h2>${t('Bot 与分配')}</h2><button class="btn sm primary" data-act="newbot">${t('新建 Bot')}</button></div>
         <details class="note help-box"><summary>${t('分配规则')}</summary><ul>
           <li>${t('朋友只能看到并操作分配给他的 Bot，看不到其他 Bot、你的 ASF 地址或 IPC 密码。')}</li>
-          <li>${t('一个 Bot 同时只分给一个朋友。分出去的 Bot 仍会显示在你的页面里（带“→ 用户名”），你也可以直接操作它，包括停止朋友的任务。')}</li>
+          <li>${t('一个 Bot 同时只分给一个朋友。分出去的 Bot 仍会显示在你的页面里（标着“已分配给”谁），你也可以直接操作它，包括停止朋友的任务。')}</li>
           <li>${t('改分配或收回时，原使用者在该 Bot 上进行中的游戏时长任务会停止。')}</li>
           <li>${t('Bot 从 ASF 中消失后，分配会自动取消；之后出现的同名 Bot 需要重新分配。')}</li></ul></details>
         <div class="table-wrap"><table><thead><tr><th>Bot</th><th>${t('所在连接')}</th><th>${t('分配给')}</th><th>${t('进行中任务')}</th><th></th></tr></thead><tbody>
@@ -1658,7 +2130,7 @@
           <td><select data-assign="${b.bot_id}" aria-label="${esc(b.bot)}"><option value="">${t('不分配（我自己管理）')}</option>
             ${users.map((u) => `<option value="${u.id}" ${u.id === b.assigned_user_id ? 'selected' : ''}>${esc(u.username)}${u.is_active ? '' : t('（已停用）')}</option>`).join('')}</select></td>
           <td>${b.active_tasks}</td>
-          <td><div class="btn-row"><button class="btn sm primary" data-act="assign" data-id="${b.bot_id}">${t('保存分配')}</button>
+          <td><div class="btn-row"><button class="btn sm" data-act="assign" data-id="${b.bot_id}" disabled>${t('保存分配')}</button>
             <button class="btn sm" data-act="admincode" data-cid="${b.connection_id}" data-bot="${esc(b.bot)}">${t('登录 Steam')}</button></div></td></tr>`).join('')}
         </tbody></table></div>${users.length ? '' : `<p class="muted small">${t('还没有普通用户。先在“邀请码”中邀请朋友注册。')}</p>`}</section>`;
     },
@@ -1682,8 +2154,8 @@
       const conns = Object.entries(h.connections).map(([k, v]) => `${badge(CONN_KIND[k] || 'err', v.text)} ${v.count}`).join(' ') || t('无');
       const tasks = STATUS_TABS.map(([k, label]) => `${badge(TASK_KIND[k], t(label))} ${h.tasks[k] || 0}`).join(' ');
       const l = h.last_24h;
-      return `<section class="panel"><div class="panel-head"><h2>${t('任务调度器')}</h2>${s.healthy ? badge('ok', t('运行正常')) : badge('err', t('未在运行或已停滞'))}</div>
-        <dl class="kv"><dt>${t('最近一轮')}</dt><dd>${fmtTime(s.last_tick_at)} · ${t('耗时 %s 毫秒，每 %d 秒一轮', s.last_tick_ms ?? '—', s.interval_seconds)}</dd>
+      return `<div class="cols even"><section class="panel"><div class="panel-head"><h2>${t('任务调度器')}</h2>${s.healthy ? badge('ok', t('运行正常')) : badge('err', t('未在运行或已停滞'))}</div>
+        <dl class="kv"><dt>${t('最近一轮')}</dt><dd>${fmtTime(s.last_tick_at)}${LANG === 'en' ? ', ' : '，'}${t('耗时 %s 毫秒，每 %d 秒一轮', s.last_tick_ms ?? '—', s.interval_seconds)}</dd>
           <dt>${t('累计轮次')}</dt><dd>${s.ticks}</dd><dt>${t('最近错误')}</dt><dd>${esc(s.last_error || t('无'))}</dd>
           <dt>${t('异常的 Bot')}</dt><dd>${h.bots_with_errors}</dd></dl></section>
         <section class="panel"><div class="panel-head"><h2>${t('ASF 连接可用性')}</h2></div><p>${conns}</p>
@@ -1694,7 +2166,7 @@
         <section class="panel"><div class="panel-head"><h2>${t('游戏时长任务（全站）')}</h2></div><p>${tasks}</p></section>
         <section class="panel"><div class="panel-head"><h2>${t('最近 24 小时')}</h2></div><dl class="kv">
           <dt>${t('登录成功 / 失败')}</dt><dd>${l.login_ok} / ${l.login_failed}</dd><dt>${t('注册成功 / 失败')}</dt><dd>${l.registrations} / ${l.register_failed}</dd>
-          <dt>${t('连接测试失败')}</dt><dd>${l.connection_test_failed}</dd><dt>${t('挂卡操作失败')}</dt><dd>${l.farming_action_failed}</dd></dl></section>`;
+          <dt>${t('连接测试失败')}</dt><dd>${l.connection_test_failed}</dd><dt>${t('挂卡操作失败')}</dt><dd>${l.farming_action_failed}</dd></dl></section></div>`;
     },
     audit(items) {
       return `<section class="panel"><p class="muted small">${t('显示登录、注册、账户与管理操作，以及所有失败的操作（最近 200 条）。不记录密码、IPC 密钥、Cookie 或令牌。')}</p>
@@ -1760,7 +2232,7 @@
     },
   };
 
-  const PAGES = { '': Playtime, overview: Overview, login: Login, register: Register, farming: Farming, playtime: Playtime,
+  const PAGES = { '': Overview, overview: Overview, login: Login, register: Register, farming: Farming, playtime: Playtime,
     connections: Connections, settings: Settings, admin: Admin };
 
   async function loadMe() {
@@ -1774,24 +2246,39 @@
   async function boot() {
     LANG = pickLang();
     try {
-      const r = await fetch('/static/i18n.json?v=15', { credentials: 'same-origin' });
+      const r = await fetch('/static/i18n.json?v=21', { credentials: 'same-origin' });
       if (r.ok) DICT = await r.json();
     } catch (e) { /* falls back to Chinese */ }
     applyLang();
     try { await loadMe(); } catch (e) { S.me = null; }
     window.addEventListener('hashchange', route);
+    document.addEventListener('keydown', modalKeydown);
     document.addEventListener('click', async (e) => {
       const l = e.target.closest('[data-lang]');
       if (l) { if (l.dataset.lang !== LANG) setLang(l.dataset.lang); return; }
       if (e.target.closest('[data-logout]')) { logout(); return; }
+      const login = e.target.closest('[data-act="signin"]');
+      if (login) {
+        const view = S.page;
+        await openLoginDialog(Number(login.dataset.cid), login.dataset.bot, { required: login.dataset.input });
+        if (S.page === view) await view.refresh();
+        return;
+      }
       const b = e.target.closest('[data-act="idleedit"]');
       if (!b) return;
       if (await openBotSettings(Number(b.dataset.cid), b.dataset.bot) && S.page && S.page.refresh) S.page.refresh();
     });
+    new MutationObserver(queueTickers).observe(document.body, { childList: true, subtree: true });
+    window.addEventListener('resize', queueTickers);
     document.addEventListener('toggle', (e) => {
+      queueTickers();
       const el = e.target;
-      if (!el.matches || !el.matches('details.games')) return;
+      if (!el.matches || !el.matches('details[data-key]')) return;
       if (el.open) openLists.add(el.dataset.key); else openLists.delete(el.dataset.key);
+    }, true);
+    document.addEventListener('error', (e) => {
+      const id = e.target.dataset?.cover;
+      if (id) { noCover.add(id); e.target.remove(); }
     }, true);
     document.addEventListener('visibilitychange', autoRefresh);
     setInterval(autoRefresh, 15000);

@@ -119,16 +119,17 @@ func TestTranslate(t *testing.T) {
 		"挂卡时显示的文字":           {"ファーム中の表示テキスト", "Farming text"},
 		"%s不存在，或你无权访问。":      {"%sが見つかりません。", "Not found: %s."},
 		"作用范围：%s 中的 Bot %s。": {"対象：%s の Bot %s。", "Scope: bot %[2]s on %[1]s."},
-		"这些设置刚被别人改过：%s。":     {"変更されました：%s。", "Changed: %s."},
-		"一次最多 %d 个游戏。":       {"%d ゲームまで。", "Up to %d games."},
-		"无法连接到 ASF。":         {"ASF に接続できません。", "Can't reach ASF."},
-		"请检查地址、端口和防火墙设置。":    {"設定を確認してください。", "Check the settings."},
+		"这些设置刚被别人改过：%s。已为你显示最新内容，请确认后再保存。": {"変更されました：%s。", "Changed: %s."},
+		"一次最多 %d 个游戏。":    {"%d ゲームまで。", "Up to %d games."},
+		"无法连接到 ASF。":      {"ASF に接続できません。", "Can't reach ASF."},
+		"请检查地址、端口和防火墙设置。": {"設定を確認してください。", "Check the settings."},
 	})
 	cases := []struct{ lang, in, want string }{
 		{"en", "ASF 连接不存在，或你无权访问。", "Not found: ASF connections."},
 		{"ja", "ASF 连接不存在，或你无权访问。", "ASF 接続が見つかりません。"},
 		{"en", "作用范围：home 中的 Bot b1。", "Scope: bot b1 on home."},
-		{"en", "这些设置刚被别人改过：在线状态、挂卡时显示的文字。", "Changed: Online status, Farming text."},
+		{"en", "这些设置刚被别人改过：在线状态、挂卡时显示的文字。已为你显示最新内容，请确认后再保存。", "Changed: Online status, Farming text."},
+		{"en", "作用范围：在线状态 中的 Bot ASF 连接。", "Scope: bot ASF 连接 on 在线状态."},
 		{"en", "一次最多 31 个游戏。", "Up to 31 games."},
 		{"en", "无法连接到 ASF。\n请检查地址、端口和防火墙设置。", "Can't reach ASF.\nCheck the settings."},
 		{"zh", "无法连接到 ASF。", "无法连接到 ASF。"},
@@ -140,9 +141,38 @@ func TestTranslate(t *testing.T) {
 			t.Errorf("tr(%s, %q) = %q, want %q", c.lang, c.in, got, c.want)
 		}
 	}
-	out := localize("en", M{"error": M{"message": "无法连接到 ASF。", "count": int64(9007199254740993)}, "list": []M{{"x": "ASF 连接"}}})
+	out := localize("en", M{"error": M{"message": "无法连接到 ASF。", "count": int64(9007199254740993)}, "list": []M{{"status_text": "ASF 连接"}}})
 	b, _ := json.Marshal(out)
-	if want := `{"error":{"count":9007199254740993,"message":"Can't reach ASF."},"list":[{"x":"ASF connections"}]}`; string(b) != want {
+	if want := `{"error":{"count":9007199254740993,"message":"Can't reach ASF."},"list":[{"status_text":"ASF connections"}]}`; string(b) != want {
 		t.Errorf("localize = %s", b)
+	}
+}
+
+func TestLocalizePreservesUserData(t *testing.T) {
+	old, oldP := catalog, patterns
+	t.Cleanup(func() { catalog, patterns = old, oldP })
+	setCatalog(readCatalog(t))
+	const name = "管理员"
+	input := M{
+		"user": M{"username": name}, "assigned": M{"message": name},
+		"tasks":       []M{{"bot": name, "note": name, "app_name": name}},
+		"settings":    M{"custom_idle": name, "custom_farming": name},
+		"connections": []M{{"name": string(sharedName)}, {"name": sharedName}},
+		"warnings":    []string{"无法连接到 ASF。"},
+	}
+	for _, lang := range []string{"en", "ja"} {
+		out := localize(lang, input).(M)
+		for _, field := range []string{"user", "assigned", "tasks", "settings"} {
+			before, _ := json.Marshal(input[field])
+			after, _ := json.Marshal(out[field])
+			if string(before) != string(after) {
+				t.Errorf("%s changed %s to %s", lang, field, after)
+			}
+		}
+		conns := out["connections"].([]M)
+		if conns[0]["name"] != string(sharedName) || conns[1]["name"] != tr(lang, string(sharedName)) ||
+			out["warnings"].([]string)[0] != tr(lang, "无法连接到 ASF。") {
+			t.Fatalf("%s: wrong display labels: %v", lang, out)
+		}
 	}
 }

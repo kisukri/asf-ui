@@ -113,7 +113,7 @@ ASF が Headless モードだと QR ログインは使えません。ASF の `co
 | `ALLOW_USER_CONNECTIONS` | `false` | 友人が自分の ASF を追加できるようにする |
 | `SESSION_IDLE_MINUTES` | `720` | 操作がないと自動ログアウトするまでの分数 |
 | `SESSION_ABSOLUTE_HOURS` | `168` | ログインの最長時間（時間） |
-| `STEAM_NAME_LOOKUP` | `true` | Steam ストアからゲーム名を取得する |
+| `STEAM_NAME_LOOKUP` | `true` | Steam からゲーム名と画像を取得する |
 | `LOG_LEVEL` | `INFO` | ログレベル |
 | `DEMO_STEAM_ID` | 空 | ログイン画面と概要に表示する Steam アカウント（SteamID64）。公開プロフィールから 2 分ごとに稼働状況を取得します |
 

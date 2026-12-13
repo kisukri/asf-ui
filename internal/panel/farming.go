@@ -169,12 +169,12 @@ func farmingPerform(u *CurrentUser, items []botRef, action string, minutes *int)
 			continue
 		}
 		seen[it] = true
-		label := it.Bot
+		var connName any
 		target := fmt.Sprintf("connection:%d/%s", it.ConnectionID, it.Bot)
 		var msg string
 		e := try(func() {
 			crow, brow := ownedBot(u.ID, it.ConnectionID, it.Bot)
-			label = displayName(crow, u.ID) + " / " + it.Bot
+			connName = displayName(crow, u.ID)
 			client := clientFor(crow)
 			managed := false
 			live, ok := liveStatus(crow, true)[it.Bot]
@@ -184,12 +184,12 @@ func farmingPerform(u *CurrentUser, items []botRef, action string, minutes *int)
 			msg = doFarmAction(client, brow, action, managed, live, seconds)
 		})
 		if e != nil {
-			results = append(results, M{"connection_id": it.ConnectionID, "bot": it.Bot, "label": label, "ok": false,
+			results = append(results, M{"connection_id": it.ConnectionID, "bot": it.Bot, "connection": connName, "ok": false,
 				"message": e.Message, "hint": e.Hint})
 			record(db, action, "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: target, Outcome: e.Code})
 			continue
 		}
-		results = append(results, M{"connection_id": it.ConnectionID, "bot": it.Bot, "label": label, "ok": true, "message": msg})
+		results = append(results, M{"connection_id": it.ConnectionID, "bot": it.Bot, "connection": connName, "ok": true, "message": msg})
 		var detail M
 		if minutes != nil {
 			detail = M{"minutes": *minutes}

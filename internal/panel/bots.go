@@ -35,7 +35,7 @@ func (c *AsfClient) CreateBot(name, login, password string) {
 	if password != "" {
 		conf["SteamPassword"] = password
 	}
-	c.request("POST", "/Api/Bot/"+url.PathEscape(name), M{"BotConfig": conf})
+	checkBotResult(name, c.request("POST", "/Api/Bot/"+url.PathEscape(name), M{"BotConfig": conf}))
 }
 
 func (c *AsfClient) Input(bot string, inputType int, value string) {
@@ -116,7 +116,7 @@ func botHosts(u *CurrentUser) []Row {
 }
 
 func botsCreatedBy(uid int64) int64 {
-	return scalar(db, "SELECT COUNT(*) FROM bots WHERE created_by = ? AND present = 1", uid)
+	return creationSlotsUsed(db, uid)
 }
 
 func myBotsInfo(u *CurrentUser) M {
@@ -130,7 +130,7 @@ func myBotsInfo(u *CurrentUser) M {
 		_ = try(func() { headless = clientFor(c).Headless() })
 		hosts = append(hosts, M{"connection_id": c.Int("id"), "name": displayName(c, u.ID), "qr_supported": headless != true})
 	}
-	return M{"quota": quota, "used": botsCreatedBy(u.ID), "hosts": hosts}
+	return M{"quota": quota, "used": botsCreatedBy(u.ID), "pending": pendingCreations(db, u.ID), "hosts": hosts}
 }
 
 func createBot(u *CurrentUser, cid int64, name, method, login, password string, assignTo *int64) M {
@@ -169,10 +169,7 @@ func createBot(u *CurrentUser, cid int64, name, method, login, password string, 
 			}
 		}
 	} else {
-		quota := one(db, "SELECT bot_quota FROM users WHERE id = ?", u.ID).Int("bot_quota")
-		if botsCreatedBy(u.ID) >= quota {
-			fail(403, "quota_exceeded", fmt.Sprintf("你最多可以新建 %d 个 Bot，已经用完。", quota), "可以先删除不用的 Bot，或请管理员提高额度。")
-		}
+		checkCreationQuota(db, u.ID)
 		assignTo = &u.ID
 	}
 	if !rateHit(db, "bot_create", strconv.FormatInt(u.ID, 10), 10, 3600) {
@@ -188,40 +185,48 @@ func createBot(u *CurrentUser, cid int64, name, method, login, password string, 
 			fail(409, "bot_exists", "ASF 中已经有同名的 Bot，请换一个名称。")
 		}
 	}
-	client.CreateBot(name, login, password)
-
+	opID := reserveCreation(u, host, name, method, assignTo)
+	if e := try(func() { client.CreateBot(name, login, password) }); e != nil {
+		if !isUncertain(e) {
+			exec(db, "DELETE FROM bot_creations WHERE id = ?", opID)
+			panic(e)
+		}
+		var bots map[string]map[string]any
+		if try(func() { bots = client.ListBots() }) != nil || bots[name] == nil {
+			fail(503, "pending", "正在确认这个 Bot 是否已创建，请稍后刷新。")
+		}
+	}
+	res := M{"bot": name, "connection_id": cid, "method": method, "warnings": []string{}}
 	var summary M
 	for i := 0; i < 10 && summary == nil; i++ {
-		time.Sleep(1500 * time.Millisecond)
-		if b, ok := client.GetBots([]string{name})[name]; ok {
-			summary = summarizeBot(name, b)
+		time.Sleep(loginPoll)
+		if e := try(func() {
+			if b, ok := client.GetBots([]string{name})[name]; ok {
+				summary = summarizeBot(name, b)
+			}
+		}); e != nil {
+			res["login_error"] = e.toMap()
+			break
 		}
 	}
-	t := now()
-	exec(db, `INSERT INTO bots (connection_id, name, present, last_seen_at, created_by) VALUES (?, ?, 1, ?, ?)
-		ON CONFLICT(connection_id, name) DO UPDATE SET present = 1, last_seen_at = excluded.last_seen_at, created_by = excluded.created_by`,
-		cid, name, t, u.ID)
-	botID := one(db, "SELECT id FROM bots WHERE connection_id = ? AND name = ?", cid, name).Int("id")
-	warnings := []string{}
-	if assignTo != nil {
-		if u.IsAdmin {
-			warnings = append(warnings, assignBot(u, botID, assignTo)...)
-		} else {
-			exec(db, "INSERT OR REPLACE INTO bot_assignments (bot_id, user_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)", botID, u.ID, u.ID, t)
-		}
+	// register it only now: until ASF has loaded the bot, a refresh would take it for a deleted one
+	botID := finishCreation(opID, u.IP)
+	if botID == 0 {
+		fail(409, "pending", "正在确认这个 Bot 是否已创建，请稍后刷新。")
 	}
-	if summary != nil {
-		if method == "qr" {
-			startQR(client, name)
-		} else if s := passwordLogin(client, name); s != nil {
-			summary = s
-		}
-	}
-	record(db, "bot_create", "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, name),
-		Detail: M{"bot": name, "method": method, "loaded": summary != nil}})
 	invalidateFarming(cid)
-	res := M{"bot": name, "bot_id": botID, "connection_id": cid, "method": method, "loaded": summary != nil, "warnings": warnings}
+	res["bot_id"], res["loaded"] = botID, summary != nil
 	if summary != nil {
+		if e := try(func() {
+			if method == "qr" {
+				startQR(client, name)
+			} else if s := passwordLogin(client, name); s != nil {
+				summary = s
+			}
+		}); e != nil {
+			res["login_error"] = e.toMap()
+			return res
+		}
 		res["online"], res["needs_input"], res["required_input"] = summary["online"], summary["needs_input"], summary["required_input"]
 		res["rejected"] = method == "password" && summary["online"] == false && summary["keep_running"] == false && summary["required_input"] == "qr_code"
 	}
@@ -426,18 +431,36 @@ func canDeleteBot(u *CurrentUser, crow, meta Row) bool {
 }
 
 func deleteBot(u *CurrentUser, cid int64, bot string) {
-	var crow, brow Row
-	if e := try(func() { crow, brow = ownedBot(u.ID, cid, bot) }); e != nil {
-		crow = loginTarget(u, cid, bot)
-		brow = one(db, "SELECT * FROM bots WHERE connection_id = ? AND name = ?", cid, bot)
+	_, brow := ownedBot(u.ID, cid, bot)
+	id := brow.Int("id")
+	ctx, cancel := adminLockCtx()
+	defer cancel()
+	unlock := lockBot(ctx, id)
+	defer unlock()
+	crow := recheckAccess(u, cid, bot)
+	brow = one(db, "SELECT created_by FROM bots WHERE id = ? AND connection_id = ? AND name = ? AND present = 1", id, cid, bot)
+	if brow == nil {
+		panic(notFound("Bot"))
 	}
 	if !canDeleteBot(u, crow, brow) {
 		fail(403, "forbidden", "只有创建这个 Bot 的人或管理员可以删除它。")
 	}
-	stopTasksWhere("bot_id = ?", []any{brow.Int("id")}, "bot_deleted")
-	clientFor(crow).DeleteBot(bot)
-	exec(db, "DELETE FROM bots WHERE id = ?", brow.Int("id"))
-	record(db, "bot_delete", "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, bot)})
+	client := clientFor(crow)
+	audit := auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, bot)}
+	if e := try(func() { client.DeleteBot(bot) }); e != nil {
+		// A lost response can mean the remote deletion already succeeded.
+		var remaining map[string]map[string]any
+		if !isUncertain(e) || try(func() { remaining = client.ListBots() }) != nil || remaining[bot] != nil {
+			audit.Outcome = e.Code
+			record(db, "bot_delete", "farming", audit)
+			panic(e)
+		}
+	}
+	db.tx(func(tx Q) {
+		// SQLite cascades to the bot's tasks, assignments and play state.
+		exec(tx, "DELETE FROM bots WHERE id = ? AND connection_id = ? AND name = ?", id, cid, bot)
+		record(tx, "bot_delete", "farming", audit)
+	})
 	invalidateFarming(cid)
 }
 
@@ -496,6 +519,9 @@ func renameBot(ctx context.Context, u *CurrentUser, cid int64, bot, newName stri
 	}
 	if one(db, "SELECT 1 FROM bot_play_state WHERE bot_id = ? AND pending_ops IS NOT NULL", botID) != nil {
 		fail(409, "pending", "上一次保存还没有确认完成，请等它完成后再改名。")
+	}
+	if one(db, "SELECT 1 FROM bot_creations WHERE connection_id = ? AND name = ?", cid, newName) != nil {
+		fail(409, "pending", "正在确认这个 Bot 是否已创建，请稍后刷新。")
 	}
 	live := client.ListBots()
 	for existing := range live {
