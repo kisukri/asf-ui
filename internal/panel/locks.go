@@ -4,30 +4,42 @@ import (
 	"context"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var (
 	botLocksMu sync.Mutex
-	botLocks   = map[int64]chan struct{}{}
+	botLocks   = map[int64]*botLock{}
 )
 
-func botLockChan(id int64) chan struct{} {
+// gen moves on every lock and unlock, so a caller can tell whether a bot was
+// touched since it last looked.
+type botLock struct {
+	held chan struct{}
+	gen  atomic.Int64
+}
+
+func botLockOf(id int64) *botLock {
 	botLocksMu.Lock()
 	defer botLocksMu.Unlock()
 	c, ok := botLocks[id]
 	if !ok {
-		c = make(chan struct{}, 1)
+		c = &botLock{held: make(chan struct{}, 1)}
 		botLocks[id] = c
 	}
 	return c
 }
 
 func lockBot(ctx context.Context, id int64) func() {
-	c := botLockChan(id)
+	c := botLockOf(id)
 	select {
-	case c <- struct{}{}:
-		return func() { <-c }
+	case c.held <- struct{}{}:
+		c.gen.Add(1)
+		return func() {
+			c.gen.Add(1)
+			<-c.held
+		}
 	case <-ctx.Done():
 		panic(newErr(503, "busy", "这个 Bot 正在被其他操作修改，请稍后再试。"))
 	}

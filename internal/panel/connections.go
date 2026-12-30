@@ -2,6 +2,7 @@ package panel
 
 import (
 	"fmt"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,6 +110,7 @@ func createConnection(u *CurrentUser, name, address, password string) M {
 	if one(db, "SELECT 1 FROM asf_connections WHERE user_id = ? AND name = ?", u.ID, name) != nil {
 		fail(409, "name_taken", "你已经有同名的连接了，请换一个名称。")
 	}
+	hitTestLimit(u)
 	var pwEnc any
 	if password != "" {
 		pwEnc = box.Encrypt(password, aad(u.ID, "password"))
@@ -119,14 +121,26 @@ func createConnection(u *CurrentUser, name, address, password string) M {
 		cid = lastID(exec(tx, `INSERT INTO asf_connections (user_id, name, url_enc, url_hint, url_fingerprint, password_enc,
 			enabled, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, 'untested', ?, ?)`,
 			u.ID, name, box.Encrypt(t.Display(), aad(u.ID, "url")), maskTarget(t),
-			box.Fingerprint(fmt.Sprintf("%s:%d", t.Host, t.Port)), pwEnc, ts, ts))
+			fingerprint(t), pwEnc, ts, ts))
 		record(tx, "connection_create", "connection", auditOpt{UserID: u.ID, IP: u.IP,
 			Target: fmt.Sprintf("connection:%d", cid), Detail: M{"name": name}})
 	})
-	return testConnection(u, getOwnedConnection(u.ID, cid))
+	return probeConnection(u, getOwnedConnection(u.ID, cid))
 }
 
-func updateConnection(u *CurrentUser, cid int64, name, address, password *string, clearPassword bool) M {
+type connectionPatch struct {
+	Name          *string `json:"name"`
+	Address       *string `json:"address"`
+	Password      *string `json:"ipc_password"`
+	ClearPassword bool    `json:"clear_password"`
+	// the new address leads to the same ASF, so its bots are still the ones we know
+	SameASF bool `json:"same_asf"`
+}
+
+func fingerprint(t Target) string { return box.Fingerprint(fmt.Sprintf("%s:%d", t.Host, t.Port)) }
+
+func updateConnection(u *CurrentUser, cid int64, in connectionPatch) (M, []string) {
+	name, address, password := in.Name, in.Address, in.Password
 	row := getOwnedConnection(u.ID, cid)
 	sets := []string{}
 	args := []any{}
@@ -142,12 +156,16 @@ func updateConnection(u *CurrentUser, cid int64, name, address, password *string
 	if address != nil && strings.TrimSpace(*address) != "" {
 		t := parseTarget(*address, u.IsAdmin)
 		sets = append(sets, "url_enc = ?", "url_hint = ?", "url_fingerprint = ?")
-		args = append(args, box.Encrypt(t.Display(), aad(u.ID, "url")), maskTarget(t), box.Fingerprint(fmt.Sprintf("%s:%d", t.Host, t.Port)))
+		args = append(args, box.Encrypt(t.Display(), aad(u.ID, "url")), maskTarget(t), fingerprint(t))
 		fields = append(fields, "url_hint")
 		changedTarget = true
-		moved = box.Fingerprint(fmt.Sprintf("%s:%d", t.Host, t.Port)) != row.Str("url_fingerprint")
+		old := Target{}
+		if try(func() { old = clientFor(row).Target }) != nil && fingerprint(t) == row.Str("url_fingerprint") {
+			old = t // the stored address can't be decrypted any more, but it was this host
+		}
+		moved = !in.SameASF && (t.Host != old.Host || t.Port != old.Port || t.Path != old.Path)
 	}
-	if clearPassword {
+	if in.ClearPassword {
 		sets, args = append(sets, "password_enc = ?"), append(args, nil)
 		changedTarget = true
 	} else if password != nil && *password != "" {
@@ -156,33 +174,63 @@ func updateConnection(u *CurrentUser, cid int64, name, address, password *string
 		changedTarget = true
 	}
 	if len(sets) == 0 {
-		return connectionDTO(row)
+		return connectionDTO(row), nil
+	}
+	retest := changedTarget && row.Bool("enabled")
+	if retest {
+		hitTestLimit(u)
 	}
 	sets, args = append(sets, "updated_at = ?"), append(args, now())
 	if changedTarget {
 		sets = append(sets, "status = 'untested'", "status_message = NULL")
 		fields = append(fields, "credentials")
 	}
-	db.tx(func(tx Q) {
+	save := func(tx Q) {
 		exec(tx, "UPDATE asf_connections SET "+strings.Join(sets, ", ")+" WHERE id = ? AND user_id = ?", append(args, cid, u.ID)...)
-		if moved {
-			// unfinished creations belong to the old ASF; a same-named bot on the new one is not theirs
-			exec(tx, "DELETE FROM bot_creations WHERE connection_id = ?", cid)
+	}
+	var warnings []string
+	if moved {
+		// Last chance to reach the old ASF, take our games out of it first.
+		if failed := releaseConnection(cid, "connection_moved"); len(failed) > 0 {
+			warnings = append(warnings, fmt.Sprintf("未能从旧 ASF 的这些 Bot 里删掉面板加的游戏：%s。请在旧 ASF 中自行删除。", strings.Join(failed, ", ")))
 		}
-	})
+		func() {
+			defer lockConnectionBots(cid)()
+			db.tx(func(tx Q) {
+				save(tx)
+				// Whatever we know belongs to the old ASF, a same-named bot on the new one is someone else's.
+				exec(tx, "DELETE FROM bot_creations WHERE connection_id = ?", cid)
+				for _, b := range all(tx, "SELECT id FROM bots WHERE connection_id = ?", cid) {
+					forgetBotTx(tx, b.Int("id"), "connection_moved")
+				}
+			})
+		}()
+		invalidateFarming(cid)
+	} else {
+		db.tx(save)
+	}
 	record(db, "connection_update", "connection", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d", cid),
 		Detail: M{"fields": fields}})
 	row = getOwnedConnection(u.ID, cid)
-	if changedTarget && row.Bool("enabled") {
-		return testConnection(u, row)
+	if retest {
+		return probeConnection(u, row), warnings
 	}
-	return connectionDTO(row)
+	return connectionDTO(row), warnings
 }
 
-func testConnection(u *CurrentUser, row Row) M {
+// Checked before anything is saved: a refused test must not leave a half-done change behind.
+func hitTestLimit(u *CurrentUser) {
 	if !rateHit(db, "conn_test", strconv.FormatInt(u.ID, 10), testLimit[0], testLimit[1]) {
 		fail(429, "rate_limited", "测试过于频繁，请几分钟后再试。")
 	}
+}
+
+func testConnection(u *CurrentUser, row Row) M {
+	hitTestLimit(u)
+	return probeConnection(u, row)
+}
+
+func probeConnection(u *CurrentUser, row Row) M {
 	if !row.Bool("enabled") {
 		fail(409, "connection_disabled", "这个连接已断开，请先重新启用。")
 	}
@@ -227,6 +275,7 @@ func testConnection(u *CurrentUser, row Row) M {
 			safe = append(safe, n)
 		}
 	}
+	waiting := 0
 	var note any
 	if len(bots) == 0 {
 		note = "连接成功，但 ASF 中还没有 Bot。"
@@ -246,13 +295,21 @@ func testConnection(u *CurrentUser, row Row) M {
 		// A new creation may have committed while ListBots was in flight.
 		for _, r := range all(tx, "SELECT id, name FROM bots WHERE connection_id = ? AND present = 1", cid) {
 			if locked[r.Int("id")] && bots[r.Str("name")] == nil {
-				forgetBotTx(tx, r.Int("id"))
+				if !botMissingTx(tx, r.Int("id"), len(bots) == 0) {
+					waiting++
+				}
 			}
 		}
 		for _, n := range safe {
 			exec(tx, `INSERT INTO bots (connection_id, name, present, last_seen_at)
 				SELECT ?, ?, 1, ? WHERE NOT EXISTS (SELECT 1 FROM bot_creations WHERE connection_id = ? AND name = ?)
-				ON CONFLICT(connection_id, name) DO UPDATE SET present = 1, last_seen_at = excluded.last_seen_at`, cid, n, t, cid, n)
+				ON CONFLICT(connection_id, name) DO UPDATE SET present = 1, last_seen_at = excluded.last_seen_at,
+					missing_since = NULL, missing_checked_at = NULL`, cid, n, t, cid, n)
+		}
+		if waiting > 0 && note == nil {
+			note = fmt.Sprintf("有 %d 个 Bot 暂时找不到。如果几分钟后还没出现，面板会收回它们的分配并停止任务。", waiting)
+		} else if waiting > 0 && len(bots) == 0 {
+			note = "ASF 现在没有返回任何 Bot，可能刚启动。原有的分配和任务会先保留。"
 		}
 		exec(tx, `UPDATE asf_connections SET status = 'ok', status_message = ?, asf_version = ?, last_tested_at = ?,
 			last_ok_at = ? WHERE id = ?`, note, ver, t, t, cid)
@@ -273,15 +330,18 @@ func setAllowUserBots(u *CurrentUser, cid int64, allow bool) M {
 	return connectionDTO(getOwnedConnection(u.ID, cid))
 }
 
-func disableUnderLocks(cid int64) {
+func lockConnectionBots(cid int64) func() {
 	var ids []int64
 	for _, r := range all(db, "SELECT id FROM bots WHERE connection_id = ?", cid) {
 		ids = append(ids, r.Int("id"))
 	}
 	ctx, cancel := adminLockCtx()
 	defer cancel()
-	unlock := lockBots(ctx, ids)
-	defer unlock()
+	return lockBots(ctx, ids)
+}
+
+func disableUnderLocks(cid int64) {
+	defer lockConnectionBots(cid)()
 	exec(db, "UPDATE asf_connections SET enabled = 0, status = 'disabled', updated_at = ? WHERE id = ?", now(), cid)
 }
 
@@ -294,9 +354,10 @@ func setConnectionEnabled(u *CurrentUser, cid int64, enabled bool) M {
 	row := getOwnedConnection(u.ID, cid)
 	warnings := []string{}
 	if enabled && !row.Bool("enabled") {
+		hitTestLimit(u)
 		exec(db, "UPDATE asf_connections SET enabled = 1, status = 'untested', updated_at = ? WHERE id = ?", now(), cid)
 		record(db, "connection_enable", "connection", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d", cid)})
-		return M{"connection": testConnection(u, getOwnedConnection(u.ID, cid)), "warnings": warnings}
+		return M{"connection": probeConnection(u, getOwnedConnection(u.ID, cid)), "warnings": warnings}
 	}
 	if !enabled && row.Bool("enabled") {
 		disableUnderLocks(cid)
@@ -313,13 +374,28 @@ func deleteConnection(u *CurrentUser, cid int64) []string {
 	warnings := []string{}
 	if row.Bool("enabled") {
 		disableUnderLocks(cid)
-		if failed := releaseConnection(cid, "connection_deleted"); len(failed) > 0 {
-			warnings = append(warnings, fmt.Sprintf("连接已删除，但未能恢复这些 Bot 的挂卡状态：%s。请在 ASF 中自行处理。", strings.Join(failed, ", ")))
-		}
+	}
+	// also when it was disabled before: an earlier cleanup may have failed
+	if failed := releaseConnection(cid, "connection_deleted"); len(failed) > 0 {
+		warnings = append(warnings, fmt.Sprintf("连接已删除，但未能从这些 Bot 的 ASF 配置中删掉面板加的游戏：%s。请在 ASF 中自行删除。", strings.Join(failed, ", ")))
 	}
 	exec(db, "DELETE FROM asf_connections WHERE id = ? AND user_id = ?", cid, u.ID)
 	record(db, "connection_delete", "connection", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d", cid),
 		Detail: M{"name": row.Str("name")}})
 	invalidateFarming(cid)
 	return warnings
+}
+
+// Fingerprints depend on the primary key, bring stored ones in line with it.
+func refreshFingerprints() {
+	for _, r := range all(db, "SELECT id, user_id, url_enc, url_fingerprint FROM asf_connections") {
+		if e := try(func() {
+			fp := fingerprint(parseTarget(box.Decrypt(r.Str("url_enc"), aad(r.Int("user_id"), "url")), true))
+			if fp != r.Str("url_fingerprint") {
+				exec(db, "UPDATE asf_connections SET url_fingerprint = ? WHERE id = ?", fp, r.Int("id"))
+			}
+		}); e != nil {
+			slog.Warn("connection address unreadable", "connection_id", r.Int("id"), "code", e.Code)
+		}
+	}
 }

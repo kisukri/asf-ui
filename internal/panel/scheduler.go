@@ -9,10 +9,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const unreachableFailAfter = 24 * 3600
+const (
+	unreachableFailAfter = 24 * 3600
+	// ASF lists few or no bots right after a restart, so missing once proves nothing
+	missingForgetAfter      = 5 * 60
+	missingEmptyForgetAfter = 30 * 60
+)
 
 type Scheduler struct {
 	holder string
@@ -20,6 +26,31 @@ type Scheduler struct {
 	cancel context.CancelFunc
 	active sync.RWMutex
 	done   chan struct{}
+
+	lastLoop  atomic.Int64
+	lastPrune int64
+}
+
+// A single round can take a while when several ASFs time out, so be patient.
+const stuckAfter = 15 * 60
+
+func (s *Scheduler) stuck() bool {
+	last := s.lastLoop.Load()
+	return last != 0 && now()-last > stuckAfter
+}
+
+func (s *Scheduler) prune() {
+	t := now()
+	if t-s.lastPrune < 3600 {
+		return
+	}
+	s.lastPrune = t
+	if d := int64(cfg.AuditRetentionDays); d > 0 {
+		exec(db, "DELETE FROM audit_log WHERE created_at < ?", t-d*86400)
+	}
+	if d := int64(cfg.TaskRetentionDays); d > 0 {
+		exec(db, "DELETE FROM playtime_tasks WHERE finished_at < ? AND status NOT IN ('running','queued')", t-d*86400)
+	}
 }
 
 var sched = &Scheduler{}
@@ -84,19 +115,46 @@ func parseApplied(s string) []int64 {
 	return out
 }
 
-// gone from asf -> forget who it belonged to, a same-named bot later is a new bot
-func forgetBotTx(tx Q, botID int64) {
+// botMissingTx notes that ASF doesn't list this bot and forgets it once that has lasted long
+// enough. empty means ASF listed no bots at all, which is far more likely a startup than a cleanup.
+func botMissingTx(tx Q, botID int64, empty bool) bool {
 	t := now()
-	exec(tx, `UPDATE playtime_tasks SET status = 'failed', stop_reason = 'bot_missing', last_error = ?, finished_at = ?, updated_at = ?
-		WHERE bot_id = ? AND status IN ('running','queued')`, "ASF 中已找不到这个 Bot", t, t, botID)
+	b := one(tx, "SELECT missing_since, missing_checked_at FROM bots WHERE id = ?", botID)
+	if b == nil {
+		return true
+	}
+	since := b.Int("missing_since")
+	// nobody was watching in between (panel or ASF down): start over
+	if since == 0 || t-b.Int("missing_checked_at") > max(180, int64(cfg.SchedulerInterval)*3) {
+		since = t
+	}
+	grace := int64(missingForgetAfter)
+	if empty {
+		grace = missingEmptyForgetAfter
+	}
+	if t-since >= grace {
+		forgetBotTx(tx, botID, "bot_missing")
+		return true
+	}
+	exec(tx, "UPDATE bots SET missing_since = ?, missing_checked_at = ? WHERE id = ?", since, t, botID)
+	exec(tx, "UPDATE bot_play_state SET confirmed = 0, wait_reason = ? WHERE bot_id = ?", "ASF 中暂时找不到这个 Bot，计时暂停", botID)
+	exec(tx, "UPDATE playtime_tasks SET last_accrued_at = ? WHERE bot_id = ? AND status = 'running'", t, botID)
+	return false
+}
+
+// forget who it belonged to, a same-named bot later is a new bot
+func forgetBotTx(tx Q, botID int64, reason string) {
+	t := now()
+	exec(tx, `UPDATE playtime_tasks SET status = 'failed', stop_reason = ?, last_error = ?, finished_at = ?, updated_at = ?
+		WHERE bot_id = ? AND status IN ('running','queued')`, reason, stopReasonText[reason], t, t, botID)
 	if a := one(tx, "SELECT user_id FROM bot_assignments WHERE bot_id = ?", botID); a != nil {
 		record(tx, "bot_unassign", "admin", auditOpt{Target: fmt.Sprintf("bot:%d", botID),
-			Detail: M{"reason": "bot_missing", "from_user": a.Int("user_id")}})
+			Detail: M{"reason": reason, "from_user": a.Int("user_id")}})
 	}
 	exec(tx, "DELETE FROM bot_assignments WHERE bot_id = ?", botID)
-	exec(tx, "UPDATE bots SET present = 0, created_by = NULL WHERE id = ?", botID)
+	exec(tx, "UPDATE bots SET present = 0, created_by = NULL, missing_since = NULL, missing_checked_at = NULL WHERE id = ?", botID)
 	exec(tx, `UPDATE bot_play_state SET managed = 0, confirmed = 0, applied_appids = '', last_error = NULL, wait_reason = NULL,
-		mode = 'config', pending_ops = NULL, updated_at = ? WHERE bot_id = ?`, t, botID)
+		mode = 'config', pending_ops = NULL, resume_farming = 0, updated_at = ? WHERE bot_id = ?`, t, botID)
 }
 
 func finishTasks(botID int64, status, reason string, errMsg any) {
@@ -166,13 +224,20 @@ func equalIDs(a, b []int64) bool {
 	return true
 }
 
-func processBot(client *AsfClient, bot Row, raw map[string]any) {
+// Time between two looks at a bot that still counts as idled. Longer gaps mean the panel was down.
+func accrualCap() int64 {
+	lastTick := scalar(db, "SELECT last_tick_ms FROM scheduler_state WHERE id = 1") / 1000
+	return int64(cfg.SchedulerInterval)*3 + min(lastTick, 600)
+}
+
+// reread is set when raw may be a little old. The config is written back whole,
+// so it has to be read again right before that.
+func processBot(client *AsfClient, bot Row, raw map[string]any, reread func() map[string]any) {
 	t := now()
 	id := bot.Int("id")
 	st := botState(id)
-	if raw == nil {
-		db.tx(func(tx Q) { forgetBotTx(tx, id) })
-		return
+	if !bot.Null("missing_since") {
+		exec(db, "UPDATE bots SET missing_since = NULL, missing_checked_at = NULL WHERE id = ?", id)
 	}
 	s := summarizeBot(bot.Str("name"), raw)
 	online, possible := s["online"].(bool), s["playing_possible"].(bool)
@@ -225,7 +290,7 @@ func processBot(client *AsfClient, bot Row, raw map[string]any) {
 	}
 
 	canAccrue := online && possible && !nowFarming
-	capSecs := int64(cfg.SchedulerInterval) * 3
+	capSecs := accrualCap()
 	for _, task := range all(db, "SELECT id, app_id, target_seconds, elapsed_seconds, last_accrued_at FROM playtime_tasks WHERE bot_id = ? AND status = 'running'", id) {
 		var delta int64
 		if canAccrue && !task.Null("last_accrued_at") && inCfg[task.Int("app_id")] {
@@ -298,6 +363,19 @@ func processBot(client *AsfClient, bot Row, raw map[string]any) {
 	state := base(map[string]any{"managed": b2i(len(newAdded) > 0), "applied_appids": joinInts(newAdded, ","),
 		"confirmed": b2i(canAccrue && allIn && !changed), "wait_reason": reason})
 
+	// farming paused for a task goes on once the last task is done
+	resumeFarming := func() {
+		if !st.Bool("resume_farming") || !online ||
+			one(db, "SELECT 1 FROM playtime_tasks WHERE bot_id = ? AND status IN ('running','queued') LIMIT 1", id) != nil {
+			return
+		}
+		if paused && try(func() { client.ResumeFarming(bot.Str("name")) }) != nil {
+			return // next round
+		}
+		saveState(id, map[string]any{"resume_farming": 0})
+		invalidateFarming(bot.Int("connection_id"))
+	}
+
 	if !changed || !online {
 		if changed {
 			state["wait_reason"] = "Bot 离线，上线后再写入 ASF 配置"
@@ -305,6 +383,13 @@ func processBot(client *AsfClient, bot Row, raw map[string]any) {
 		}
 		state["last_error"] = nil
 		saveState(id, state)
+		resumeFarming()
+		return
+	}
+	if reread != nil {
+		if raw = reread(); raw != nil {
+			processBot(client, bot, raw, nil)
+		}
 		return
 	}
 
@@ -333,6 +418,7 @@ func processBot(client *AsfClient, bot Row, raw map[string]any) {
 		state["wait_reason"] = "已写入 ASF 配置，Bot 重连后开始计时"
 	}
 	saveState(id, state)
+	resumeFarming()
 	invalidateFarming(bot.Int("connection_id"))
 }
 
@@ -341,9 +427,25 @@ func processConnection(ctx context.Context, crow Row, bots []Row, includeDisable
 	var connErr *AppError
 	if e := try(func() {
 		client = clientFor(crow)
-		client.Ctx = ctx
+		client.Ctx, client.Reuse = ctx, true
 	}); e != nil {
 		connErr = e
+	}
+	// One read for all of them. It only counts for bots nobody touched since.
+	var listed map[string]map[string]any
+	seen := map[int64]int64{}
+	if connErr == nil && len(bots) > 1 {
+		for _, b := range bots {
+			seen[b.Int("id")] = botLockOf(b.Int("id")).gen.Load()
+		}
+		if e := try(func() { listed = client.ListBots() }); e != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if e.Code != "bad_response" { // may just be too large, then ask bot by bot
+				connErr = e
+			}
+		}
 	}
 	for _, b := range bots {
 		if ctx.Err() != nil {
@@ -364,7 +466,8 @@ func processConnection(ctx context.Context, crow Row, bots []Row, includeDisable
 			if ctx.Err() != nil {
 				return
 			}
-			if c := one(db, "SELECT enabled FROM asf_connections WHERE id = ?", crow.Int("id")); c == nil || (!c.Bool("enabled") && !includeDisabled) {
+			c := one(db, "SELECT enabled, url_enc FROM asf_connections WHERE id = ?", crow.Int("id"))
+			if c == nil || (!c.Bool("enabled") && !includeDisabled) || c.Str("url_enc") != crow.Str("url_enc") {
 				return
 			}
 			// re-read under the lock, it may have been renamed or removed meanwhile
@@ -379,19 +482,37 @@ func processConnection(ctx context.Context, crow Row, bots []Row, includeDisable
 				onUnreachable(b, e)
 				return
 			}
-			var raw map[string]any
-			if e := try(func() { raw = client.GetBots([]string{b.Str("name")})[b.Str("name")] }); e != nil {
-				if ctx.Err() != nil {
-					return
+			name := b.Str("name")
+			read := func() (raw map[string]any) {
+				e := try(func() { raw = client.GetBots([]string{name})[name] })
+				if e != nil && ctx.Err() == nil {
+					connErr = e
+					onUnreachable(b, e)
 				}
-				connErr = e
-				onUnreachable(b, e)
+				return raw
+			}
+			var raw map[string]any
+			var reread func() map[string]any
+			if last, ok := seen[b.Int("id")]; ok && listed != nil && botLockOf(b.Int("id")).gen.Load() == last+1 {
+				raw, reread = listed[name], read
+			} else {
+				raw = read()
+			}
+			if connErr != nil || ctx.Err() != nil {
 				return
 			}
-			if ctx.Err() != nil {
+			exec(db, "UPDATE bot_play_state SET failing_since = NULL WHERE bot_id = ? AND failing_since IS NOT NULL", b.Int("id"))
+			if raw == nil {
+				others := listed
+				if others == nil {
+					if e := try(func() { others = client.ListBots() }); e != nil {
+						return
+					}
+				}
+				db.tx(func(tx Q) { botMissingTx(tx, b.Int("id"), len(others) == 0) })
 				return
 			}
-			if e := try(func() { processBot(client, b, raw) }); e != nil {
+			if e := try(func() { processBot(client, b, raw, reread) }); e != nil {
 				slog.Warn("bot sync failed", "bot_id", b.Int("id"), "code", e.Code)
 			}
 		}()
@@ -414,7 +535,8 @@ func processConnection(ctx context.Context, crow Row, bots []Row, includeDisable
 func botsNeedingWork(botIDs []int64) map[int64][]Row {
 	q := `SELECT b.* FROM bots b WHERE b.id IN (
 		SELECT bot_id FROM playtime_tasks WHERE status IN ('running','queued')
-		UNION SELECT bot_id FROM bot_play_state WHERE managed = 1 OR pending_ops IS NOT NULL)`
+		UNION SELECT bot_id FROM bot_play_state WHERE managed = 1 OR resume_farming = 1 OR pending_ops IS NOT NULL
+		UNION SELECT id FROM bots WHERE present = 1 AND missing_since IS NOT NULL)`
 	var args []any
 	if botIDs != nil {
 		q += " AND b.id IN (" + placeholders(len(botIDs)) + ")"
@@ -545,6 +667,7 @@ func (s *Scheduler) tick() {
 	}
 	exec(db, "DELETE FROM rate_limits WHERE window_start < ?", now()-86400)
 	exec(db, "DELETE FROM sessions WHERE expires_at < ?", now())
+	s.prune()
 	exec(db, "UPDATE scheduler_state SET last_tick_at = ?, last_tick_ms = ?, last_error = ?, ticks = ticks + 1 WHERE id = 1 AND holder = ?",
 		now(), time.Since(started).Milliseconds(), errText, s.holder)
 }
@@ -561,7 +684,7 @@ func (s *Scheduler) syncBot(botID int64) {
 func (s *Scheduler) releaseConnection(cid int64) []string {
 	var ids []int64
 	for _, r := range all(db, `SELECT s.bot_id FROM bot_play_state s JOIN bots b ON b.id = s.bot_id
-		WHERE b.connection_id = ? AND s.managed = 1`, cid) {
+		WHERE b.connection_id = ? AND (s.managed = 1 OR s.resume_farming = 1)`, cid) {
 		ids = append(ids, r.Int("bot_id"))
 	}
 	if len(ids) == 0 {
@@ -591,11 +714,13 @@ func (s *Scheduler) Start() {
 	s.holder = newHolder()
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.done = make(chan struct{})
+	s.lastLoop.Store(now())
 	go func() {
 		defer close(s.done)
 		ticker := time.NewTicker(time.Duration(cfg.SchedulerInterval) * time.Second)
 		defer ticker.Stop()
 		for {
+			s.lastLoop.Store(now())
 			func() {
 				defer func() {
 					if r := recover(); r != nil {

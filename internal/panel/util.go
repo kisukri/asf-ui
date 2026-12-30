@@ -65,6 +65,21 @@ func try(fn func()) (err *AppError) {
 	return nil
 }
 
+// safely also catches raw errors (a failed query, say) that try lets through.
+func safely(fn func()) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if e, ok := r.(error); ok {
+				err = e
+			} else {
+				err = fmt.Errorf("%v", r)
+			}
+		}
+	}()
+	fn()
+	return nil
+}
+
 func check(err error) {
 	if err != nil {
 		panic(err)

@@ -55,7 +55,7 @@ func TestCreateTaskRevokedDuringNameLookup(t *testing.T) {
 	assignBot(e.admin, bid, &e.friend.ID)
 	cfg.SteamNameLookup = true
 	started, release := make(chan struct{}), make(chan struct{})
-	fetchNameFn = func(int64) string { close(started); <-release; return "" }
+	fetchNameFn = func(int64, string) (string, error) { close(started); <-release; return "", nil }
 	writes := f.writeCount()
 	done := make(chan *AppError, 1)
 	go func() {

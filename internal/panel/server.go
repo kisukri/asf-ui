@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,7 +106,10 @@ func handle(mux *http.ServeMux, pattern string, level int, fn func(c *ctx) any) 
 			b.write(w)
 			return
 		}
-		writeJSON(w, 200, localize(requestLang(r), res))
+		lang := requestLang(r)
+		res = localize(lang, res)
+		localizeGameNames(lang, res)
+		writeJSON(w, 200, res)
 	})
 }
 
@@ -165,6 +169,7 @@ func newRouter(static fs.FS) http.Handler {
 		}
 	})
 	handle(mux, "GET /api/demo", public, func(c *ctx) any { return demoView() })
+	handle(mux, "GET /api/demo/avatar", public, func(c *ctx) any { return demoAvatar() })
 	handle(mux, "POST /api/auth/register", public, func(c *ctx) any {
 		var in struct {
 			InviteCode string `json:"invite_code"`
@@ -223,7 +228,7 @@ func newRouter(static fs.FS) http.Handler {
 
 	handle(mux, "GET /api/overview", authed, func(c *ctx) any {
 		return M{"targets": targets(c.user.ID), "task_counts": taskCounts(c.user.ID, ""),
-			"tasks": listTasks(c.user.ID, "", 1000, ""), "farming": farmingOverview(c.user, false)}
+			"tasks": currentTasks(c.user.ID), "farming": farmingOverview(c.user, false)}
 	})
 	handle(mux, "GET /api/targets", authed, func(c *ctx) any { return M{"targets": targets(c.user.ID)} })
 	handle(mux, "GET /api/connections", authed, func(c *ctx) any { return M{"connections": listConnections(c.user.ID)} })
@@ -243,16 +248,12 @@ func newRouter(static fs.FS) http.Handler {
 		return M{"connection": createConnection(c.user, in.Name, in.Address, pw)}
 	})
 	handle(mux, "PATCH /api/connections/{id}", authed, func(c *ctx) any {
-		var in struct {
-			Name          *string `json:"name"`
-			Address       *string `json:"address"`
-			Password      *string `json:"ipc_password"`
-			ClearPassword bool    `json:"clear_password"`
-		}
+		var in connectionPatch
 		c.bind(&in)
 		need(in.Name == nil || runeLen(*in.Name) <= 40, "name")
 		need(in.Address == nil || runeLen(*in.Address) <= 300, "address")
-		return M{"connection": updateConnection(c.user, c.pathID("id"), in.Name, in.Address, in.Password, in.ClearPassword)}
+		conn, warnings := updateConnection(c.user, c.pathID("id"), in)
+		return M{"connection": conn, "warnings": append([]string{}, warnings...)}
 	})
 	handle(mux, "POST /api/connections/{id}/test", authed, func(c *ctx) any {
 		return M{"connection": testConnection(c.user, getOwnedConnection(c.user.ID, c.pathID("id")))}
@@ -481,7 +482,7 @@ func newRouter(static fs.FS) http.Handler {
 			}
 			return M{"app_id": appID, "name": name}
 		}
-		return M{"app_id": appID, "name": lookupName(db, appID)}
+		return M{"app_id": appID, "name": namesIn([]int64{appID}, "zh", 1, steamHTTP.Timeout)[appID]}
 	})
 
 	handle(mux, "GET /api/admin/invites", adminOnly, func(c *ctx) any { return M{"invites": listInvites()} })
@@ -531,10 +532,25 @@ func newRouter(static fs.FS) http.Handler {
 		panic(newErr(404, "not_found", "接口不存在。"))
 	})
 
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, M{"ok": true}) })
-	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		problem := ""
+		if err := safely(func() { one(db, "SELECT id FROM scheduler_state") }); err != nil {
+			slog.Error("health check: database", "error", err)
+			problem = "database"
+		} else if sched.stuck() {
+			problem = "scheduler"
+		}
+		if problem != "" {
+			writeJSON(w, 503, M{"ok": false, "problem": problem})
+			return
+		}
+		writeJSON(w, 200, M{"ok": true})
+	})
+	assets := loadAssets(static)
+	mux.Handle("GET /static/{path...}", assets)
 	index, err := fs.ReadFile(static, "index.html")
 	check(err)
+	index = bytes.ReplaceAll(index, []byte(`"/static/`), []byte(`"/static/`+assets.version+"/"))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" && r.Method != "HEAD" {
 			writeJSON(w, 405, localize(requestLang(r), M{"error": M{"code": "method_not_allowed", "message": "请求方式不正确。"}}))

@@ -55,6 +55,21 @@ type AsfClient struct {
 	Target   Target
 	Password string
 	Ctx      context.Context
+	// Set for a run of many small requests from one goroutine: resolve the address
+	// once and keep the connection open in between.
+	Reuse bool
+	http  *http.Client
+}
+
+func (c *AsfClient) httpClient(ctx context.Context, timeout time.Duration) *http.Client {
+	if c.http != nil {
+		return c.http
+	}
+	h := pinnedClient(c.Target, resolveTarget(ctx, c.Target), timeout, c.Reuse)
+	if c.Reuse {
+		c.http = h
+	}
+	return h
 }
 
 func (c *AsfClient) request(method, path string, body any) any {
@@ -65,7 +80,7 @@ func (c *AsfClient) request(method, path string, body any) any {
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout*2)
 	defer cancel()
-	ip := resolveTarget(ctx, c.Target)
+	client := c.httpClient(ctx, timeout)
 	var payload io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -84,7 +99,7 @@ func (c *AsfClient) request(method, path string, body any) any {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := pinnedClient(c.Target, ip, timeout).Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		panic(mapNetErr(err))
 	}
@@ -106,7 +121,10 @@ func (c *AsfClient) request(method, path string, body any) any {
 		panic(asfErr("bad_response", "ASF 地址发生了跳转，本网站不跟随跳转。", "请填写最终的 ASF 地址（包括 https 和端口）。"))
 	}
 	var data map[string]any
-	if err := json.Unmarshal(raw, &data); err != nil || data == nil {
+	// Configs are written back whole and hold 64-bit ids, which a float64 would round.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&data); err != nil || data == nil {
 		panic(asfErr("bad_response", "对方返回的不是 ASF IPC 数据。", "请确认地址指向 ASF 的 IPC 端口。"))
 	}
 	success, hasSuccess := data["Success"]
@@ -342,8 +360,14 @@ func timespanSeconds(v any) any {
 }
 
 func num(v any) (float64, bool) {
-	f, ok := v.(float64)
-	return f, ok
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
+	}
+	return 0, false
 }
 
 func gameInfo(g map[string]any) M {
@@ -373,15 +397,16 @@ func requiredInputKey(v any) any {
 	byName := map[string]string{"login": "login", "password": "password", "steamguard": "steam_guard",
 		"steamparentalcode": "parental_code", "twofactorauthentication": "two_factor", "cryptkey": "cryptkey",
 		"deviceconfirmation": "device_confirmation", "qrcodelogin": "qr_code"}
-	switch x := v.(type) {
-	case float64:
-		if k, ok := names[int(x)]; ok {
+	if f, ok := num(v); ok {
+		if k, ok := names[int(f)]; ok {
 			return k
 		}
-		if x != 0 {
+		if f != 0 {
 			return "other"
 		}
-	case string:
+		return nil
+	}
+	if x, ok := v.(string); ok {
 		if k, ok := byName[strings.ToLower(x)]; ok {
 			return k
 		}

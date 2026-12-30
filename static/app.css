@@ -186,7 +186,7 @@ textarea { min-height: 72px; resize: vertical; }
 .form { display: grid; gap: 20px; min-width: 0; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 20px; }
 .field { min-width: 0; }
-.field label, .duration legend { display: block; font-weight: 600; margin-bottom: 6px; padding: 0; }
+.field label, .field .label, .duration legend { display: block; font-weight: 600; margin-bottom: 6px; padding: 0; }
 .field label.check { display: inline-flex; font-weight: 400; margin: 0; }
 .field .help, .duration .help { color: var(--muted); font-size: 13px; margin-top: 6px; }
 .field .help:empty { display: none; }

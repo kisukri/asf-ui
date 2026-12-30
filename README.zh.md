@@ -79,6 +79,8 @@ sudo systemctl reload caddy
 | 看日志 | `docker compose logs -f` |
 | 重启 | `docker compose restart` |
 | 生成邀请码（1 次、72 小时、额度 1） | `docker compose exec asf-panel /asf-panel create-invite 1 72 1` |
+| 忘记密码（重设并退出所有设备） | `docker compose exec asf-panel /asf-panel reset-password 用户名` |
+| 删除用户（连同其连接和任务） | `docker compose exec asf-panel /asf-panel delete-user 用户名` |
 | 备份数据库 | `docker compose stop && docker compose cp asf-panel:/data ./backup && docker compose start` |
 
 ## 常见问题
@@ -116,6 +118,19 @@ ASF 开启了 Headless（无头模式）时不支持扫码。在 ASF 的 `config
 | `STEAM_NAME_LOOKUP` | `true` | 从 Steam 读取游戏名称和封面 |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `DEMO_STEAM_ID` | 空 | 在登录页和总览展示的 Steam 账号（SteamID64），每 2 分钟从公开资料读取挂机状态 |
+| `TRUSTED_PROXY_HOPS` | `1` | 面板前面有几层反向代理。只有 Caddy 就是 1，前面再加一层 CDN 就是 2；填错会认错访客 IP |
+| `AUDIT_RETENTION_DAYS` | `180` | 操作记录保留几天，`0` 表示一直保留 |
+| `TASK_RETENTION_DAYS` | `180` | 已结束的任务记录保留几天，`0` 表示一直保留 |
+| `SCHEDULER_INTERVAL_SECONDS` | `30` | 多久检查一次 Bot（10–300 秒） |
+| `ASF_TIMEOUT_SECONDS` | `8` | 等 ASF 回应的时间（2–30 秒） |
+| `ASF_MAX_CONNECTIONS_PER_USER` | `5` | 每人最多添加几个 ASF |
+| `ASF_REQUIRE_HTTPS` | `true` | 公网 ASF 地址必须用 https |
+| `ASF_ALLOW_PRIVATE_CIDRS` | 空 | 允许普通用户连接的内网网段，如 `10.1.0.0/16`，用逗号分隔 |
+| `ASF_ALLOWED_PORTS` | `80,443,1024-65535` | ASF 地址可以用的端口 |
+| `ASF_DENIED_PORTS` | 常见数据库等端口 | ASF 地址不能用的端口 |
+| `ASF_MAX_RESPONSE_BYTES` | `4194304` | ASF 单次回应的大小上限（字节） |
+
+值写错（如 `ture`）时面板不会启动，`docker compose logs` 里会写明是哪一项。
 
 ## 注意
 
@@ -126,6 +141,9 @@ ASF 开启了 Headless（无头模式）时不支持扫码。在 ASF 的 `config
 - “停止挂卡”在 ASF 重启后失效。
 - 跳过列表按 Bot 保存。
 - 面板服务器掌握 ASF 密码，请保护好服务器和 `.env`。
+- 添加时长任务时暂停的挂卡，会在这个 Bot 的任务都结束后自动恢复；期间手动启动或停止过，就以手动为准。
+- Bot 从 ASF 中消失约 5 分钟后（ASF 一个 Bot 都没返回时为 30 分钟），面板会收回分配并停止它的任务。
+- 修改 ASF 地址时，如果还是同一台 ASF，请勾选“还是同一台 ASF”，否则会收回分配并停止任务。
 
 ## 不用 Docker
 

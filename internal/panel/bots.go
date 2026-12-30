@@ -91,7 +91,7 @@ func nowPlaying(u *CurrentUser) []M {
 							own = append(own, g)
 						}
 					}
-					names := gameNames(own)
+					names := namesIn(own, "zh", maxGamesPlayedConcurrently, 0) // polled often, don't wait for steam
 					cg := []M{}
 					for _, g := range own {
 						cg = append(cg, M{"app_id": g, "name": names[g]})
@@ -344,6 +344,11 @@ func changeSteamLogin(ctx context.Context, u *CurrentUser, client *AsfClient, ci
 		fail(502, "asf_error", "读不到这个 Bot 的 ASF 配置。")
 	}
 	client.SetConfig(bot, conf, map[string]any{"SteamLogin": login, "SteamPassword": password, "PasswordFormat": 0})
+	// ASF drops the bot and loads it again. Keep the lock until it's back, or others take it for deleted.
+	time.Sleep(3 * loginPoll)
+	for i := 0; i < 8 && botSummary(client, bot) == nil; i++ {
+		time.Sleep(loginPoll)
+	}
 }
 
 func passwordStart(ctx context.Context, u *CurrentUser, cid int64, bot, login, password string) M {
@@ -364,10 +369,6 @@ func passwordStart(ctx context.Context, u *CurrentUser, cid int64, bot, login, p
 	if !s["online"].(bool) {
 		if change {
 			changeSteamLogin(ctx, u, client, cid, bot, login, password)
-			time.Sleep(3 * loginPoll) // asf drops the bot and loads it again
-			for i := 0; i < 8 && botSummary(client, bot) == nil; i++ {
-				time.Sleep(loginPoll)
-			}
 		}
 		if r := passwordLogin(client, bot); r != nil {
 			s = r
@@ -549,7 +550,8 @@ func renameBot(ctx context.Context, u *CurrentUser, cid int64, bot, newName stri
 		}
 	}
 	db.tx(func(tx Q) {
-		exec(tx, "DELETE FROM bots WHERE connection_id = ? AND name = ? AND present = 0", cid, newName)
+		// ASF had no bot of that name a moment ago, so any row for it is a leftover
+		exec(tx, "DELETE FROM bots WHERE connection_id = ? AND name = ? AND id != ?", cid, newName, botID)
 		exec(tx, "UPDATE bots SET name = ?, last_seen_at = ? WHERE id = ?", newName, now(), botID)
 		record(tx, "bot_rename", "farming", auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, newName),
 			Detail: M{"from": bot, "to": newName}})

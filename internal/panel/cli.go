@@ -24,6 +24,8 @@ const usage = `usage: asf-panel <command>
   gen-key                     print a new credential key
   migrate                     apply database migrations
   create-admin <name>         create an admin (asks for a password)
+  reset-password <name>       set a new password and sign the user out everywhere
+  delete-user <name>          delete a user with their connections and tasks
   create-invite [uses] [hrs] [quota]
                               create an invite code (shown once), quota = bots the new user may create
   rotate-keys                 re-encrypt stored ASF credentials with the primary key
@@ -86,6 +88,8 @@ func Main(args []string, assets fs.FS) (code int) {
 		slog.Info("migrations applied", "versions", strings.Join(applied, ", "))
 	}
 
+	refreshFingerprints()
+
 	switch cmd {
 	case "serve":
 		static, err := fs.Sub(assets, "static")
@@ -99,6 +103,16 @@ func Main(args []string, assets fs.FS) (code int) {
 			return 2
 		}
 		createAdmin(args[0])
+	case "reset-password", "delete-user":
+		if len(args) != 1 {
+			fmt.Fprintf(os.Stderr, "usage: asf-panel %s <name>\n", cmd)
+			return 2
+		}
+		if cmd == "delete-user" {
+			deleteUser(args[0])
+		} else {
+			resetPassword(args[0])
+		}
 	case "create-invite":
 		uses, hours, quota := 1, 72, 0
 		if len(args) > 0 {
@@ -138,7 +152,7 @@ func Main(args []string, assets fs.FS) (code int) {
 				}
 				t := parseTarget(u, true)
 				exec(tx, "UPDATE asf_connections SET url_enc = ?, password_enc = ?, url_fingerprint = ? WHERE id = ?",
-					box.Encrypt(u, aad(uid, "url")), pw, box.Fingerprint(fmt.Sprintf("%s:%d", t.Host, t.Port)), r.Int("id"))
+					box.Encrypt(u, aad(uid, "url")), pw, fingerprint(t), r.Int("id"))
 				n++
 			}
 		})
@@ -166,13 +180,64 @@ func readPassword(prompt string) string {
 	return strings.TrimRight(line, "\r\n")
 }
 
-func createAdmin(username string) {
-	username = validateUsername(username)
-	pw := readPassword("admin password: ")
+func askNewPassword(prompt, username string) string {
+	pw := readPassword(prompt)
 	if term.IsTerminal(int(os.Stdin.Fd())) && pw != readPassword("again: ") {
 		fail(400, "mismatch", "passwords do not match")
 	}
 	validateNewPassword(pw, username)
+	return pw
+}
+
+func cliUser(name string) Row {
+	u := one(db, "SELECT id, username, is_admin FROM users WHERE username = ?", strings.TrimSpace(name))
+	if u == nil {
+		fail(404, "not_found", "no such user")
+	}
+	return u
+}
+
+func resetPassword(name string) {
+	u := cliUser(name)
+	h := hashPassword(askNewPassword("new password: ", u.Str("username")))
+	key := strings.ToLower(u.Str("username"))
+	db.tx(func(tx Q) {
+		exec(tx, "UPDATE users SET password_hash = ?, password_changed_at = ? WHERE id = ?", h, now(), u.Int("id"))
+		exec(tx, "DELETE FROM sessions WHERE user_id = ?", u.Int("id"))
+		exec(tx, "DELETE FROM rate_limits WHERE bucket IN ('login_user','login_spread') AND (key = ? OR instr(key, ?) = 1)", key, key+"|")
+		record(tx, "reset_password", "account", auditOpt{UserID: u.Int("id"), Detail: M{"via": "cli"}})
+	})
+	fmt.Printf("password of %s changed, all sessions signed out\n", u.Str("username"))
+}
+
+func deleteUser(name string) {
+	u := cliUser(name)
+	id := u.Int("id")
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprintf(os.Stderr, "this deletes %s with their ASF connections and tasks. type the name to confirm: ", u.Str("username"))
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		if strings.TrimSpace(line) != u.Str("username") {
+			fail(400, "canceled", "names differ, nothing deleted")
+		}
+	}
+	db.tx(func(tx Q) {
+		if u.Bool("is_admin") && one(tx, "SELECT 1 FROM users WHERE is_admin = 1 AND is_active = 1 AND id != ?", id) == nil {
+			fail(409, "last_admin", "this is the only active admin")
+		}
+		// Only the running server can take our games out of ASF, and only while it knows the connection.
+		if one(tx, `SELECT 1 FROM bot_play_state s JOIN bots b ON b.id = s.bot_id JOIN asf_connections c ON c.id = b.connection_id
+			WHERE c.user_id = ? AND s.managed = 1`, id) != nil {
+			fail(409, "in_use", "the panel still has games on this user's ASF. disconnect or delete their connections in the panel first")
+		}
+		exec(tx, "DELETE FROM users WHERE id = ?", id)
+		record(tx, "user_delete", "admin", auditOpt{Target: fmt.Sprintf("user:%d", id), Detail: M{"username": u.Str("username"), "via": "cli"}})
+	})
+	fmt.Printf("user %s deleted\n", u.Str("username"))
+}
+
+func createAdmin(username string) {
+	username = validateUsername(username)
+	pw := askNewPassword("admin password: ", username)
 	h := hashPassword(pw)
 	db.tx(func(tx Q) {
 		if one(tx, "SELECT 1 FROM users WHERE username = ?", username) != nil {

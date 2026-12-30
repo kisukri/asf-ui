@@ -298,7 +298,7 @@ func TestStaleGameNamesRefresh(t *testing.T) {
 	setupEnv(t)
 	cfg.SteamNameLookup = true
 	calls := 0
-	fetchNameFn = func(id int64) string { calls++; return fmt.Sprintf("New %d", id) }
+	fetchNameFn = func(id int64, _ string) (string, error) { calls++; return fmt.Sprintf("New %d", id), nil }
 	exec(db, "INSERT INTO app_names (app_id, name, fetched_at) VALUES (1, 'Old', ?), (2, 'Fresh', ?)", now()-40*86400, now())
 	names := gameNamesOpt(ids(1, 2), 5)
 	if names[1] != "New 1" || names[2] != "Fresh" || calls != 1 {

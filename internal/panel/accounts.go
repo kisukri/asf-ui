@@ -7,7 +7,8 @@ import (
 )
 
 var (
-	loginUserLimit   = [2]int64{5, 15 * 60}
+	loginUserLimit   = [2]int64{5, 15 * 60}  // per user and address, so nobody can lock out someone else
+	loginSpreadLimit = [2]int64{60, 15 * 60} // per user from all addresses the user never logged in from
 	loginIPLimit     = [2]int64{20, 15 * 60}
 	registerIPLimit  = [2]int64{10, 3600}
 	inviteInvalidMsg = "邀请码无效、已过期或已用完。"
@@ -15,7 +16,7 @@ var (
 
 func register(r *http.Request, inviteCode, username, password string) string {
 	ip := clientIP(r)
-	if !rateHit(db, "register_ip", ip, registerIPLimit[0], registerIPLimit[1]) {
+	if !rateHit(db, "register_ip", rateIP(ip), registerIPLimit[0], registerIPLimit[1]) {
 		fail(429, "rate_limited", "注册尝试过于频繁，请稍后再试。")
 	}
 	username = validateUsername(username)
@@ -60,13 +61,25 @@ func register(r *http.Request, inviteCode, username, password string) string {
 func login(r *http.Request, username, password string) string {
 	ip := clientIP(r)
 	key := truncate(strings.ToLower(strings.TrimSpace(username)), 64)
-
-	if !rateHit(db, "login_ip", ip, loginIPLimit[0], loginIPLimit[1]) ||
-		!rateHit(db, "login_user", key, loginUserLimit[0], loginUserLimit[1]) {
-		record(db, "login", "auth", auditOpt{IP: ip, Outcome: "rate_limited", Detail: M{"username": key}})
+	from := rateIP(ip)
+	userKey := key + "|" + from
+	limit := func(bucket, k string, lim [2]int64) {
+		n := rateCount(db, bucket, k, lim[1])
+		if n <= lim[0] {
+			return
+		}
+		if n == lim[0]+1 { // one line per window is enough
+			record(db, "login", "auth", auditOpt{IP: ip, Outcome: "rate_limited", Detail: M{"username": key}})
+		}
 		fail(429, "rate_limited", "登录失败次数过多，请 15 分钟后再试。")
 	}
+	limit("login_ip", from, loginIPLimit)
+	limit("login_user", userKey, loginUserLimit)
 	u := one(db, "SELECT id, password_hash, is_active FROM users WHERE username = ?", strings.TrimSpace(username))
+	spread := u == nil || one(db, "SELECT 1 FROM audit_log WHERE user_id = ? AND action = 'login' AND ip = ? AND outcome = 'ok' LIMIT 1", u.Int("id"), ip) == nil
+	if spread {
+		limit("login_spread", key, loginSpreadLimit)
+	}
 	stored := ""
 	if u != nil {
 		stored = u.Str("password_hash")
@@ -84,8 +97,11 @@ func login(r *http.Request, username, password string) string {
 		record(db, "login", "auth", auditOpt{UserID: u.Int("id"), IP: ip, Outcome: "disabled"})
 		fail(403, "account_disabled", "该账户已被管理员停用。")
 	}
-	rateReset(db, "login_user", key)
-	rateUndo(db, "login_ip", ip)
+	rateReset(db, "login_user", userKey)
+	rateUndo(db, "login_ip", from)
+	if spread {
+		rateUndo(db, "login_spread", key)
+	}
 	var newHash string
 	if rehash {
 		newHash = hashPassword(password)

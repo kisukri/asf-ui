@@ -5,4 +5,5 @@ data/
 /asf-panel
 /asf-panel.exe
 /dist/
+node_modules/
 asf/

@@ -14,6 +14,11 @@ func friendCanUse(e *testEnv, cid int64, bot string) bool {
 	return try(func() { ownedBot(e.friend.ID, cid, bot) }) == nil
 }
 
+// as if ASF had been answering without this bot for that long
+func ageMissing(bid, secs int64) {
+	exec(db, "UPDATE bots SET missing_since = missing_since - ?, missing_checked_at = ? WHERE id = ?", secs, now(), bid)
+}
+
 func assertForgotten(t *testing.T, bid int64) {
 	t.Helper()
 	if n := scalar(db, "SELECT COUNT(*) FROM bot_assignments WHERE bot_id = ?", bid); n != 0 {
@@ -39,6 +44,11 @@ func TestVanishedBotOnRefreshLosesAssignment(t *testing.T) {
 	tid := newTask(t, e.friend, cid, "b1", "440", "vanish-key-0001")
 
 	f.set(func(f *fakeASF) { delete(f.bots, "b1") })
+	refreshConn(e, cid)
+	if !friendCanUse(e, cid, "b1") || taskStatus(tid) != "running" {
+		t.Fatal("one look without the bot must not cost anything")
+	}
+	ageMissing(bid, missingForgetAfter)
 	refreshConn(e, cid)
 	assertForgotten(t, bid)
 	if taskStatus(tid) != "failed" {
@@ -71,7 +81,15 @@ func TestVanishedBotOnSchedulerLosesAssignment(t *testing.T) {
 	tid := newTask(t, e.friend, cid, "b1", "440", "vanish-key-0002")
 	exec(db, "UPDATE bot_play_state SET pending_ops = ? WHERE bot_id = ?", `{"user_id":2,"add":[20],"at":1}`, bid)
 
-	f.set(func(f *fakeASF) { delete(f.bots, "b1") })
+	f.set(func(f *fakeASF) {
+		delete(f.bots, "b1")
+		f.bots["keep"] = &fakeBot{Connected: true, Paused: true, Status: 1}
+	})
+	sched.syncBot(bid)
+	if !friendCanUse(e, cid, "b1") || taskStatus(tid) != "running" {
+		t.Fatal("one look without the bot must not cost anything")
+	}
+	ageMissing(bid, missingForgetAfter)
 	sched.syncBot(bid)
 	assertForgotten(t, bid)
 	if taskStatus(tid) != "failed" || !pendingOf(bid).Null("pending_ops") {

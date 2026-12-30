@@ -30,7 +30,9 @@ const (
 
 var usernameRe = regexp.MustCompile(`^[A-Za-z0-9_\-\x{4e00}-\x{9fff}]{3,32}$`)
 
-var dummyHash = hashPassword("timing-equalizer-not-a-real-password")
+// Never matches anything. Unknown users are checked against it so they take as long as real ones.
+var dummyHash = fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s", argonMemory, argonTime, argonThreads,
+	base64.RawStdEncoding.EncodeToString(make([]byte, argonSaltLen)), base64.RawStdEncoding.EncodeToString(make([]byte, argonKeyLen)))
 
 func randBytes(n int) []byte {
 	b := make([]byte, n)
@@ -151,6 +153,7 @@ func normalizeInviteCode(code string) string {
 type CredentialBox struct {
 	keys    map[string]cipher.AEAD
 	primary string
+	macKey  []byte
 }
 
 var kidRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,16}$`)
@@ -182,6 +185,9 @@ func newCredentialBox(spec string) (*CredentialBox, error) {
 		b.keys[kid] = gcm
 		if b.primary == "" {
 			b.primary = kid
+			m := hmac.New(sha256.New, raw)
+			m.Write([]byte("asfp-fingerprint"))
+			b.macKey = m.Sum(nil)
 		}
 	}
 	if b.primary == "" {
@@ -221,8 +227,7 @@ func (b *CredentialBox) Decrypt(blob, aad string) string {
 }
 
 func (b *CredentialBox) Fingerprint(value string) string {
-	key := sha256.Sum256([]byte("asfp-fingerprint:" + b.primary))
-	m := hmac.New(sha256.New, key[:])
+	m := hmac.New(sha256.New, b.macKey)
 	m.Write([]byte(value))
 	return hex.EncodeToString(m.Sum(nil))
 }

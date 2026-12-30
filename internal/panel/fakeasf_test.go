@@ -37,6 +37,8 @@ type fakeASF struct {
 	failGetAfterWrite bool
 	lostEnabled       bool
 	renames           int
+	skip              map[string][]string
+	refuseSkip        bool
 	headless          bool
 	onCreate          func() *fakeBot
 	intercept         func(http.ResponseWriter, *http.Request) bool
@@ -286,11 +288,43 @@ func (f *fakeASF) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Unlock()
 		reply(w, 200, true, nil)
+	case r.Method == "POST" && (strings.HasSuffix(path, "/Pause") || strings.HasSuffix(path, "/Resume")):
+		name, _ := url.PathUnescape(strings.Split(path, "/")[3])
+		f.set(func(f *fakeASF) {
+			if b := f.bots[name]; b != nil {
+				b.Paused = strings.HasSuffix(path, "/Pause")
+			}
+		})
+		reply(w, 200, true, nil)
+	case r.Method == "POST" && path == "/Api/Command":
+		var body struct{ Command string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		out := f.command(strings.Fields(body.Command))
+		f.mu.Unlock()
+		reply(w, 200, true, out)
 	case r.Method == "POST":
 		reply(w, 200, true, nil)
 	default:
 		reply(w, 404, false, nil)
 	}
+}
+
+func (f *fakeASF) command(args []string) string {
+	if len(args) < 2 {
+		return ""
+	}
+	if f.skip == nil {
+		f.skip = map[string][]string{}
+	}
+	bot := args[1]
+	if args[0] == "fbadd" && !f.refuseSkip {
+		f.skip[bot] = append(f.skip[bot], strings.Split(args[2], ",")...)
+	}
+	if args[0] == "fb" {
+		return "<" + bot + "> " + strings.Join(f.skip[bot], ", ")
+	}
+	return "<" + bot + "> Done!"
 }
 
 type testEnv struct {
@@ -303,7 +337,7 @@ func setupEnv(t *testing.T) *testEnv {
 	cfg = &Settings{
 		DatabasePath: filepath.Join(dir, "t.db"), SessionIdleMinutes: 60, SessionAbsoluteHours: 24,
 		AllowedPorts: [][2]int{{1, 65535}}, DeniedPorts: map[int]bool{}, RequireHTTPS: true, TimeoutSeconds: 2,
-		MaxResponseBytes: 1 << 20, MaxConnectionsPerUser: 10, SchedulerInterval: 10, SchedulerReassert: 300,
+		MaxResponseBytes: 1 << 20, MaxConnectionsPerUser: 10, SchedulerInterval: 10,
 	}
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
@@ -311,14 +345,24 @@ func setupEnv(t *testing.T) *testEnv {
 	if box, err = newCredentialBox("k1:" + base64.StdEncoding.EncodeToString(key)); err != nil {
 		t.Fatal(err)
 	}
-	db = openDB(cfg.DatabasePath)
-	t.Cleanup(func() { db.Close() })
+	// close this very database: db points elsewhere once a test sets up again,
+	// and Windows can't delete a file that is still open
+	d := openDB(cfg.DatabasePath)
+	db = d
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("closing the database: %v", err)
+		}
+		if n := d.Stats().OpenConnections; n != 0 {
+			t.Errorf("%d database connections still in use after the test", n)
+		}
+	})
 	migrate(db, os.DirFS("../.."))
 	sched = &Scheduler{holder: "test"}
 	farmCacheMu.Lock()
 	farmCache = map[int64]farmCacheEntry{}
 	farmCacheMu.Unlock()
-	fetchNameFn = func(int64) string { return "" }
+	fetchNameFn = func(int64, string) (string, error) { return "", nil }
 	t1 := now()
 	exec(db, "INSERT INTO users (id, username, password_hash, is_admin, is_active, created_at, password_changed_at) VALUES (1, 'admin', 'x', 1, 1, ?, ?)", t1, t1)
 	exec(db, "INSERT INTO users (id, username, password_hash, is_admin, is_active, created_at, password_changed_at) VALUES (2, 'friend', 'x', 0, 1, ?, ?)", t1, t1)

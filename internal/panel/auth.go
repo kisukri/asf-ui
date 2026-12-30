@@ -3,6 +3,7 @@ package panel
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 )
 
@@ -29,8 +30,11 @@ func sessionCookie() string {
 
 func clientIP(r *http.Request) string {
 	if cfg.TrustProxyHeaders {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			return truncate(strings.TrimSpace(strings.Split(xff, ",")[0]), 64)
+		// Proxies append on the right. Anything further left than our own proxies was sent by the client.
+		hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+		at := max(0, len(hops)-max(1, cfg.TrustedProxyHops))
+		if ip, err := netip.ParseAddr(strings.TrimSpace(hops[at])); err == nil {
+			return ip.Unmap().WithZone("").String()
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -38,6 +42,16 @@ func clientIP(r *http.Request) string {
 		host = r.RemoteAddr
 	}
 	return truncate(host, 64)
+}
+
+// one IPv6 customer usually has a whole /64 to pick addresses from
+func rateIP(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil || !a.Is6() {
+		return ip
+	}
+	p, _ := a.Prefix(64)
+	return p.String()
 }
 
 func createSession(q Q, userID int64, r *http.Request) string {

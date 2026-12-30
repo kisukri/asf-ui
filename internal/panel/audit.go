@@ -6,19 +6,19 @@ import (
 	"strings"
 )
 
-func rateLimited(q Q, bucket, key string, limit, window int64) bool {
-	r := one(q, "SELECT window_start, count FROM rate_limits WHERE bucket = ? AND key = ?", bucket, key)
-	return r != nil && now()-r.Int("window_start") < window && r.Int("count") >= limit
+func rateHit(q Q, bucket, key string, limit, window int64) bool {
+	return rateCount(q, bucket, key, window) <= limit
 }
 
-func rateHit(q Q, bucket, key string, limit, window int64) bool {
+// rateCount adds a hit and returns how many there are in this window
+func rateCount(q Q, bucket, key string, window int64) int64 {
 	t := now()
 	exec(q, `INSERT INTO rate_limits (bucket, key, window_start, count) VALUES (?, ?, ?, 1)
 		ON CONFLICT (bucket, key) DO UPDATE SET
 		  count = CASE WHEN ? - window_start >= ? THEN 1 ELSE count + 1 END,
 		  window_start = CASE WHEN ? - window_start >= ? THEN ? ELSE window_start END`,
 		bucket, key, t, t, window, t, window, t)
-	return scalar(q, "SELECT count FROM rate_limits WHERE bucket = ? AND key = ?", bucket, key) <= limit
+	return scalar(q, "SELECT count FROM rate_limits WHERE bucket = ? AND key = ?", bucket, key)
 }
 
 func rateUndo(q Q, bucket, key string) {

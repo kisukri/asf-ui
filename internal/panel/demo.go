@@ -193,13 +193,19 @@ func pollDemo(steamID string) {
 		since_exact = excluded.since_exact, last_error = NULL, checked_at = excluded.checked_at`, steamID, string(data), p.State, since, exact, t)
 }
 
-func runDemo(ctx context.Context) {
+// runDemo polls until ctx ends, then closes the returned channel.
+func runDemo(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
 	if cfg.DemoSteamID == "" {
-		return
+		close(done)
+		return done
 	}
 	go func() {
+		defer close(done)
 		for {
-			_ = try(func() { pollDemo(cfg.DemoSteamID) })
+			if err := safely(func() { pollDemo(cfg.DemoSteamID) }); err != nil {
+				slog.Error("demo poll failed", "error", err)
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -207,6 +213,7 @@ func runDemo(ctx context.Context) {
 			}
 		}
 	}()
+	return done
 }
 
 func demoView() M {
@@ -225,6 +232,9 @@ func demoView() M {
 		out["error"] = !r.Null("last_error")
 		return out
 	}
+	if p.Avatar != "" {
+		p.Avatar = "/api/demo/avatar?v=" + sha256Hex(p.Avatar)[:12]
+	}
 	out["profile"] = p
 	out["checked_at"] = r.Int("checked_at")
 	out["stale"] = !r.Null("last_error")
@@ -233,4 +243,17 @@ func demoView() M {
 		out["since_exact"] = r.Bool("since_exact")
 	}
 	return out
+}
+
+// Served on its own so the browser can keep it, the profile is polled every minute.
+func demoAvatar() *blob {
+	r := one(db, "SELECT data FROM demo_state WHERE steam_id = ?", cfg.DemoSteamID)
+	var p demoProfile
+	if r != nil && json.Unmarshal([]byte(r.Str("data")), &p) == nil {
+		ct, b64, _ := strings.Cut(strings.TrimPrefix(p.Avatar, "data:"), ";base64,")
+		if data, err := base64.StdEncoding.DecodeString(b64); err == nil && len(data) > 0 {
+			return &blob{Type: ct, Data: data}
+		}
+	}
+	panic(notFound("头像"))
 }

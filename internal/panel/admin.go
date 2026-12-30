@@ -116,21 +116,22 @@ func setUserActive(admin *CurrentUser, uid int64, active bool) []string {
 		UNION SELECT b.id FROM bots b JOIN asf_connections c ON c.id = b.connection_id WHERE c.user_id = ?`, uid, uid) {
 		botIDs = append(botIDs, r.Int("id"))
 	}
-	ctx, cancel := adminLockCtx()
-	unlock := lockBots(ctx, botIDs)
-	exec(db, "UPDATE users SET is_active = ? WHERE id = ?", b2i(active), uid)
-	if !active {
-		exec(db, "DELETE FROM sessions WHERE user_id = ?", uid)
-	}
-	unlock()
-	cancel()
+	func() {
+		ctx, cancel := adminLockCtx()
+		defer cancel()
+		defer lockBots(ctx, botIDs)()
+		exec(db, "UPDATE users SET is_active = ? WHERE id = ?", b2i(active), uid)
+		if !active {
+			exec(db, "DELETE FROM sessions WHERE user_id = ?", uid)
+		}
+	}()
 	if !active {
 		bots := stopTasksWhere("user_id = ?", []any{uid}, "user_disabled")
 		for _, b := range bots {
 			sched.syncBot(b)
 		}
 		if len(bots) > 0 {
-			warnings = append(warnings, fmt.Sprintf("已停止该用户 %d 个 Bot 上的游戏时长任务，并尝试恢复其挂卡状态。", len(bots)))
+			warnings = append(warnings, fmt.Sprintf("已停止该用户 %d 个 Bot 上的游戏时长任务。", len(bots)))
 		}
 	}
 	action := "user_disable"
@@ -209,7 +210,7 @@ func assignBot(admin *CurrentUser, botID int64, userID *int64) []string {
 		n := affected(exec(tx, `UPDATE playtime_tasks SET status = 'stopped', stop_reason = 'bot_reassigned', finished_at = ?, updated_at = ?
 			WHERE bot_id = ? AND user_id != ? AND status IN ('running','queued')`, t, t, botID, newUser))
 		if n > 0 {
-			warnings = append(warnings, fmt.Sprintf("原使用者在该 Bot 上的 %d 个游戏时长任务已停止，Bot 会恢复到任务前的挂卡状态。", n))
+			warnings = append(warnings, fmt.Sprintf("原使用者在该 Bot 上的 %d 个游戏时长任务已停止。", n))
 		}
 		action := "bot_unassign"
 		var to any

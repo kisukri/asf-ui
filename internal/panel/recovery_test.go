@@ -312,7 +312,7 @@ func TestPendingCreationCanBeAbandoned(t *testing.T) {
 	other := newFakeASF(t)
 	other.set(func(f *fakeASF) { f.bots["first"] = &fakeBot{Status: 1} })
 	addr := other.srv.URL
-	if err := try(func() { updateConnection(e.admin, cid, nil, &addr, nil, false) }); err != nil {
+	if err := try(func() { updateConnection(e.admin, cid, connectionPatch{Address: &addr}) }); err != nil {
 		t.Fatalf("address change blocked: %v", err)
 	}
 	if botsCreatedBy(e.friend.ID) != 0 || friendCanUse(e, cid, "first") {

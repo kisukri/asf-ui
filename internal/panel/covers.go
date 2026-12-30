@@ -41,8 +41,7 @@ func cover(c *ctx, appID int64) *blob {
 	if again := one(db, "SELECT type, image, expires_at FROM app_covers WHERE app_id = ?", appID); again != nil && again.Int("expires_at") > now() {
 		return coverBlob(again)
 	}
-	// adding many games at once only names the first few
-	lookupName(db, appID)
+	gameNamesOpt([]int64{appID}, 1)
 	img, err := fetchCoverFn(appID)
 	if err != nil {
 		ttl := int64(coverRetryTTL)

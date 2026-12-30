@@ -79,6 +79,8 @@ sudo systemctl reload caddy
 | ログを見る | `docker compose logs -f` |
 | 再起動 | `docker compose restart` |
 | 招待コードを作る（1 回・72 時間・Bot 作成枠 1） | `docker compose exec asf-panel /asf-panel create-invite 1 72 1` |
+| パスワードを忘れた（再設定し、全端末をログアウト） | `docker compose exec asf-panel /asf-panel reset-password ユーザー名` |
+| ユーザーを削除（接続とタスクも削除） | `docker compose exec asf-panel /asf-panel delete-user ユーザー名` |
 | データベースのバックアップ | `docker compose stop && docker compose cp asf-panel:/data ./backup && docker compose start` |
 
 ## よくある質問
@@ -116,6 +118,19 @@ ASF が Headless モードだと QR ログインは使えません。ASF の `co
 | `STEAM_NAME_LOOKUP` | `true` | Steam からゲーム名と画像を取得する |
 | `LOG_LEVEL` | `INFO` | ログレベル |
 | `DEMO_STEAM_ID` | 空 | ログイン画面と概要に表示する Steam アカウント（SteamID64）。公開プロフィールから 2 分ごとに稼働状況を取得します |
+| `TRUSTED_PROXY_HOPS` | `1` | パネルの前にあるリバースプロキシの段数。Caddy だけなら 1、その前に CDN があれば 2。間違えると訪問者の IP を誤認します |
+| `AUDIT_RETENTION_DAYS` | `180` | 操作記録を残す日数。`0` で無期限 |
+| `TASK_RETENTION_DAYS` | `180` | 終了したタスクの記録を残す日数。`0` で無期限 |
+| `SCHEDULER_INTERVAL_SECONDS` | `30` | Bot を確認する間隔（10–300 秒） |
+| `ASF_TIMEOUT_SECONDS` | `8` | ASF の応答を待つ時間（2–30 秒） |
+| `ASF_MAX_CONNECTIONS_PER_USER` | `5` | 1 人が追加できる ASF の数 |
+| `ASF_REQUIRE_HTTPS` | `true` | 公開 ASF アドレスに https を必須にする |
+| `ASF_ALLOW_PRIVATE_CIDRS` | 空 | 一般ユーザーが接続できるプライベートネットワーク。例：`10.1.0.0/16`、カンマ区切り |
+| `ASF_ALLOWED_PORTS` | `80,443,1024-65535` | ASF アドレスに使えるポート |
+| `ASF_DENIED_PORTS` | 主なデータベースなどのポート | ASF アドレスに使えないポート |
+| `ASF_MAX_RESPONSE_BYTES` | `4194304` | ASF の 1 回の応答の上限（バイト） |
+
+値が正しくない場合（`ture` など）、パネルは起動しません。どの項目かは `docker compose logs` に出ます。
 
 ## 知っておくこと
 
@@ -126,6 +141,9 @@ ASF が Headless モードだと QR ログインは使えません。ASF の `co
 - 「ファーム停止」は ASF を再起動すると元に戻ります。
 - スキップリストは Bot ごとに保存されます。
 - パネルのサーバーは ASF のパスワードを持っています。サーバーと `.env` は大切に扱ってください。
+- タスクのために一時停止したファームは、その Bot のタスクがすべて終わると自動で再開します。途中で手動で開始・停止した場合は、その選択が優先されます。
+- Bot が ASF から消えて約 5 分たつと（ASF が Bot を 1 つも返さない場合は 30 分）、割り当てを解除してタスクを停止します。
+- ASF のアドレスを変更するとき、同じ ASF なら「同じ ASF で、アドレスだけが変わった」にチェックしてください。しないと割り当てが解除され、タスクが停止します。
 
 ## Docker を使わない場合
 

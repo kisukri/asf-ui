@@ -22,6 +22,7 @@ var stopReasonText = map[string]string{
 	"target_reached":       "已达到目标时长，自动停止",
 	"connection_disabled":  "所在 ASF 连接被断开",
 	"connection_deleted":   "所在 ASF 连接被删除",
+	"connection_moved":     "所在 ASF 连接换成了另一台 ASF",
 	"user_disabled":        "账户被管理员停用",
 	"bot_missing":          "ASF 中已找不到这个 Bot",
 	"unreachable_too_long": "长时间无法连接 ASF",
@@ -144,6 +145,18 @@ func listTasks(uid int64, status string, limit int, who string) []M {
 	return out
 }
 
+// currentTasks are the active ones, plus those that just ended: their games stay in the ASF
+// config for a moment and the start page has to tell them from games set in ASF itself.
+func currentTasks(uid int64) []M {
+	where, args := tasksOf("", uid)
+	out := []M{}
+	for _, r := range all(db, taskSelect+" WHERE "+where+` AND (t.status IN ('running','queued') OR t.updated_at > ?)
+		ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, t.updated_at DESC LIMIT 1000`, append(args, now()-300)...) {
+		out = append(out, taskDTO(r, uid))
+	}
+	return out
+}
+
 func taskCounts(uid int64, who string) M {
 	out := M{}
 	for k := range taskStatusText {
@@ -187,12 +200,15 @@ func parseGamesUpTo(games []string, limit int) []int64 {
 	return ids
 }
 
-func gameNames(ids []int64) map[int64]any { return gameNamesOpt(ids, 5) }
+func gameNames(ids []int64) map[int64]any { return gameNamesOpt(ids, maxGamesPlayedConcurrently) }
 
 func previewTask(u *CurrentUser, cid int64, bot string, games []string, hours, minutes int) M {
 	crow, brow := ownedBot(u.ID, cid, bot)
 	ids := parseGames(games)
 	target := targetSeconds(hours, minutes)
+	if !rateHit(db, "task_preview", strconv.FormatInt(u.ID, 10), 60, 600) {
+		fail(429, "rate_limited", "操作过于频繁，请稍后再试。")
+	}
 	running := scalar(db, "SELECT COUNT(*) FROM playtime_tasks WHERE bot_id = ? AND status = 'running'", brow.Int("id"))
 	var cardsPending bool
 	_ = try(func() {
@@ -298,7 +314,7 @@ func createTasks(ctx context.Context, u *CurrentUser, cid int64, bot string, gam
 			}
 		})
 		if pauseFarming && len(created) > 0 {
-			pauseResult = pauseForTasks(u, crow, bot)
+			pauseResult = pauseForTasks(u, crow, brow)
 		}
 	}()
 	if len(created) == 0 {
@@ -318,8 +334,8 @@ func createTasks(ctx context.Context, u *CurrentUser, cid int64, bot string, gam
 
 // The tasks are already committed. Report a failed pause separately so callers
 // can retry just the farming action.
-func pauseForTasks(u *CurrentUser, crow Row, bot string) M {
-	cid := crow.Int("id")
+func pauseForTasks(u *CurrentUser, crow, brow Row) M {
+	cid, bot := crow.Int("id"), brow.Str("name")
 	defer invalidateFarming(cid)
 	e := try(func() {
 		live, ok := liveStatus(crow, true)[bot]
@@ -328,6 +344,8 @@ func pauseForTasks(u *CurrentUser, crow Row, bot string) M {
 		}
 		if !live["farming"].(M)["paused"].(bool) {
 			clientFor(crow).PauseFarming(bot, true, 0)
+			botState(brow.Int("id"))
+			saveState(brow.Int("id"), map[string]any{"resume_farming": 1})
 		}
 	})
 	audit := auditOpt{UserID: u.ID, IP: u.IP, Target: fmt.Sprintf("connection:%d/%s", cid, bot)}

@@ -194,7 +194,7 @@ func resolveTarget(ctx context.Context, t Target) string {
 	return addrs[0].Unmap().String()
 }
 
-func pinnedClient(t Target, ip string, timeout time.Duration) *http.Client {
+func pinnedClient(t Target, ip string, timeout time.Duration, keepAlive bool) *http.Client {
 	dialer := &net.Dialer{Timeout: timeout}
 	transport := &http.Transport{
 		Proxy: nil,
@@ -205,7 +205,8 @@ func pinnedClient(t Target, ip string, timeout time.Duration) *http.Client {
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, ServerName: t.Host},
 		TLSHandshakeTimeout:   timeout,
 		ResponseHeaderTimeout: timeout,
-		DisableKeepAlives:     true,
+		DisableKeepAlives:     !keepAlive,
+		IdleConnTimeout:       15 * time.Second,
 	}
 	return &http.Client{
 		Transport: transport,

@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -60,12 +61,12 @@ func TestCatalogVerbsMatch(t *testing.T) {
 func TestCatalogCoversGoStrings(t *testing.T) {
 	cat := readCatalog(t)
 	files, _ := filepath.Glob("*.go")
-	fs := token.NewFileSet()
+	fset := token.NewFileSet()
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
 			continue
 		}
-		af, err := parser.ParseFile(fs, f, nil, 0)
+		af, err := parser.ParseFile(fset, f, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,7 +85,7 @@ func TestCatalogCoversGoStrings(t *testing.T) {
 			s, err := strconv.Unquote(bl.Value)
 			if err == nil && hasHan(s) {
 				if _, ok := cat[s]; !ok {
-					t.Errorf("%s: no translation for %q", fs.Position(bl.Pos()), s)
+					t.Errorf("%s: no translation for %q", fset.Position(bl.Pos()), s)
 				}
 			}
 			return true
@@ -94,19 +95,46 @@ func TestCatalogCoversGoStrings(t *testing.T) {
 
 func TestCatalogCoversFrontend(t *testing.T) {
 	cat := readCatalog(t)
-	b, err := os.ReadFile("../../static/app.js")
-	if err != nil {
-		t.Fatal(err)
-	}
 	lit := regexp.MustCompile(`'((?:[^'\\\n]|\\.)*)'`)
-	for _, m := range lit.FindAllStringSubmatch(string(b), -1) {
-		s := strings.ReplaceAll(m[1], `\'`, `'`)
-		if !hasHan(s) || s == "中文" || s == "日本語" {
+	files := 0
+	check(filepath.WalkDir("../../static", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || filepath.Ext(path) != ".js" {
+			return err
+		}
+		files++
+		b, err := os.ReadFile(path)
+		for _, m := range lit.FindAllStringSubmatch(string(b), -1) {
+			s := strings.ReplaceAll(m[1], `\'`, `'`)
+			if !hasHan(s) || s == "中文" || s == "日本語" {
+				continue
+			}
+			if _, ok := cat[s]; !ok {
+				t.Errorf("%s: no translation for %q", path, s)
+			}
+		}
+		return err
+	}))
+	if files < 10 {
+		t.Fatalf("only found %d scripts", files)
+	}
+}
+
+// Missing preloads would load modules one level at a time.
+func TestIndexPreloadsEveryModule(t *testing.T) {
+	index, err := os.ReadFile("../../static/index.html")
+	check(err)
+	want := 0
+	for name := range loadAssets(os.DirFS("../../static")).files {
+		if filepath.Ext(name) != ".js" {
 			continue
 		}
-		if _, ok := cat[s]; !ok {
-			t.Errorf("app.js: no translation for %q", s)
+		want++
+		if !strings.Contains(string(index), `"/static/`+name+`"`) {
+			t.Errorf("index.html doesn't mention %s", name)
 		}
+	}
+	if got := strings.Count(string(index), `.js"`); got != want {
+		t.Errorf("index.html names %d scripts, there are %d", got, want)
 	}
 }
 

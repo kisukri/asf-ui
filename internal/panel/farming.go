@@ -102,7 +102,7 @@ func farmingOverview(u *CurrentUser, force bool) []M {
 			continue
 		}
 		meta := map[string]Row{}
-		for _, r := range all(db, `SELECT b.name, b.skip_count, b.skip_checked_at, b.created_by, s.managed, s.prev_farming_paused,
+		for _, r := range all(db, `SELECT b.name, b.skip_count, b.skip_checked_at, b.created_by, s.resume_farming,
 			(SELECT COUNT(*) FROM playtime_tasks t WHERE t.bot_id = b.id AND t.status IN ('running','queued')) AS tasks
 			FROM bots b LEFT JOIN bot_play_state s ON s.bot_id = b.id WHERE b.connection_id = ? AND b.present = 1`, cid) {
 			meta[r.Str("name")] = r
@@ -126,7 +126,7 @@ func farmingOverview(u *CurrentUser, force bool) []M {
 				bot[k] = v
 			}
 			bot["state"], bot["state_text"] = key, text
-			bot["playtime"] = M{"managed": false, "playtime_tasks": m.Int("tasks")}
+			bot["playtime"] = M{"playtime_tasks": m.Int("tasks"), "resume_farming": m.Bool("resume_farming")}
 			bot["skip"] = M{"count": m["skip_count"], "checked_at": m["skip_checked_at"]}
 			bot["deletable"] = canDeleteBot(u, c, m)
 			bot["idle_games"] = withNames(s["idle_games"].([]int64))
@@ -164,6 +164,12 @@ func farmingPerform(u *CurrentUser, items []botRef, action string, minutes *int)
 	results := []M{}
 	touched := map[int64]bool{}
 	seen := map[botRef]bool{}
+	// one status read per connection, not per bot
+	type snapshot struct {
+		bots map[string]M
+		err  *AppError
+	}
+	lives := map[int64]snapshot{}
 	for _, it := range items {
 		if seen[it] {
 			continue
@@ -176,12 +182,19 @@ func farmingPerform(u *CurrentUser, items []botRef, action string, minutes *int)
 			crow, brow := ownedBot(u.ID, it.ConnectionID, it.Bot)
 			connName = displayName(crow, u.ID)
 			client := clientFor(crow)
-			managed := false
-			live, ok := liveStatus(crow, true)[it.Bot]
+			snap, have := lives[it.ConnectionID]
+			if !have {
+				snap.err = try(func() { snap.bots = liveStatus(crow, true) })
+				lives[it.ConnectionID] = snap
+			}
+			if snap.err != nil {
+				panic(snap.err)
+			}
+			live, ok := snap.bots[it.Bot]
 			if !ok {
 				fail(404, "bot_missing", "ASF 中找不到这个 Bot。", "请在“ASF 连接”中重新测试以刷新 Bot 列表。")
 			}
-			msg = doFarmAction(client, brow, action, managed, live, seconds)
+			msg = doFarmAction(client, brow, action, live, seconds)
 		})
 		if e != nil {
 			results = append(results, M{"connection_id": it.ConnectionID, "bot": it.Bot, "connection": connName, "ok": false,
@@ -203,16 +216,18 @@ func farmingPerform(u *CurrentUser, items []botRef, action string, minutes *int)
 	return results
 }
 
-func doFarmAction(client *AsfClient, brow Row, action string, managed bool, live M, seconds int) string {
+// the user decided about farming, so don't resume it on our own when tasks end
+func keepFarmingChoice(brow Row) {
+	exec(db, "UPDATE bot_play_state SET resume_farming = 0 WHERE bot_id = ?", brow.Int("id"))
+}
+
+func doFarmAction(client *AsfClient, brow Row, action string, live M, seconds int) string {
 	name := brow.Str("name")
 	paused := live["farming"].(M)["paused"].(bool)
 	online, keepRunning := live["online"].(bool), live["keep_running"].(bool)
 	switch action {
 	case "farm_start":
-		if managed {
-			exec(db, "UPDATE bot_play_state SET prev_farming_paused = 0 WHERE bot_id = ?", brow.Int("id"))
-			return "该 Bot 正在执行游戏时长任务；已记录：任务全部结束后自动恢复挂卡。"
-		}
+		keepFarmingChoice(brow)
 		if !online {
 			fail(409, "bot_offline", "Bot 离线，无法启动挂卡。", "请先启动 Bot。")
 		}
@@ -222,19 +237,13 @@ func doFarmAction(client *AsfClient, brow Row, action string, managed bool, live
 		client.ResumeFarming(name)
 		return "已发送启动挂卡指令。"
 	case "farm_stop":
-		if managed {
-			exec(db, "UPDATE bot_play_state SET prev_farming_paused = 1 WHERE bot_id = ?", brow.Int("id"))
-			return "该 Bot 正在执行游戏时长任务（挂卡已暂停）；已记录：任务结束后保持停止挂卡。"
-		}
+		keepFarmingChoice(brow)
 		if paused {
 			return "挂卡本来就是停止状态，无需操作。"
 		}
 		client.PauseFarming(name, true, 0)
 		return "已停止挂卡。ASF 重启后会按 Bot 自身配置重新开始挂卡。"
 	case "farm_pause_temp":
-		if managed {
-			fail(409, "playtime_active", "该 Bot 正在执行游戏时长任务，不能临时暂停。")
-		}
 		if paused {
 			fail(409, "already_paused", "挂卡已处于停止/暂停状态。")
 		}
@@ -245,11 +254,8 @@ func doFarmAction(client *AsfClient, brow Row, action string, managed bool, live
 			return "Bot 已在运行或正在连接中。"
 		}
 		client.StartBot(name)
-		return "已发送启动 Bot 指令。若需要 Steam 令牌或验证码，请在 ASF 中自行完成，本网站不收集这些信息。"
+		return "已发送启动 Bot 指令。如果需要登录验证，稍后可以在这个 Bot 上点“登录”完成。"
 	case "bot_stop":
-		if managed {
-			fail(409, "playtime_active", "该 Bot 有进行中的游戏时长任务，请先停止这些任务。")
-		}
 		if !keepRunning && !online {
 			return "Bot 已经是停止状态。"
 		}
@@ -270,9 +276,6 @@ func skipScope(u *CurrentUser, cid int64, bot string) (Row, []Row) {
 		fail(409, "connection_disabled", "这个连接已断开，暂时无法操作。")
 	}
 	names := visibleBotNames(u.ID, cid)
-	if len(names) > 30 {
-		names = names[:30]
-	}
 	if len(names) == 0 {
 		fail(404, "no_bots", "这个连接下没有你可以操作的 Bot。")
 	}
@@ -307,13 +310,27 @@ func scopeName(bot string) string {
 	return "connection"
 }
 
+// Once ASF stops answering, the remaining bots get the same error without another timeout each.
+func unlessDown(down **AppError, fn func()) *AppError {
+	if *down != nil {
+		return *down
+	}
+	e := try(fn)
+	if e != nil && (e.Code == "timeout" || e.Code == "unreachable") {
+		*down = e
+	}
+	return e
+}
+
 func skipGet(u *CurrentUser, cid int64, bot string) M {
 	crow, bots := skipScope(u, cid, bot)
 	client := clientFor(crow)
+	client.Reuse = true
 	out := []M{}
+	var down *AppError
 	for _, b := range bots {
 		var ids []int64
-		if e := try(func() { ids = client.Blacklist(b.Str("name")) }); e != nil {
+		if e := unlessDown(&down, func() { ids = client.Blacklist(b.Str("name")) }); e != nil {
 			out = append(out, M{"bot": b.Str("name"), "apps": []M{}, "error": e.Message})
 			continue
 		}
@@ -341,18 +358,15 @@ func skipModify(u *CurrentUser, cid int64, bot, op string, games []string) M {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	crow, bots := skipScope(u, cid, bot)
 	client := clientFor(crow)
+	client.Reuse = true
 	if op == "add" {
-		for i, a := range ids {
-			if i >= 5 {
-				break
-			}
-			lookupName(db, a)
-		}
+		gameNames(ids)
 	}
 	results := []M{}
+	var down *AppError
 	for _, b := range bots {
 		var current []int64
-		if e := try(func() {
+		if e := unlessDown(&down, func() {
 			if op == "add" {
 				client.BlacklistAdd(b.Str("name"), ids)
 			} else {
@@ -364,6 +378,22 @@ func skipModify(u *CurrentUser, cid int64, bot, op string, games []string) M {
 			continue
 		}
 		rememberSkip(b.Int("id"), current)
+		// the command itself answers "success: true" either way
+		have := map[int64]bool{}
+		for _, id := range current {
+			have[id] = true
+		}
+		var refused []int64
+		for _, id := range ids {
+			if have[id] != (op == "add") {
+				refused = append(refused, id)
+			}
+		}
+		if len(refused) > 0 {
+			results = append(results, M{"bot": b.Str("name"), "ok": false, "apps": withNames(current),
+				"message": fmt.Sprintf("ASF 没有接受这些游戏：%s", joinInts(refused, ", "))})
+			continue
+		}
 		results = append(results, M{"bot": b.Str("name"), "ok": true, "apps": withNames(current)})
 	}
 	target := fmt.Sprintf("connection:%d/%s", cid, bot)

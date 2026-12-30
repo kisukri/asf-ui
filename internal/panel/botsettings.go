@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 )
@@ -246,7 +247,7 @@ func settingsView(u *CurrentUser, cid int64, bot string, raw map[string]any, loo
 	ids := confGames(conf)
 	budget := 0
 	if lookup {
-		budget = 5
+		budget = maxGamesPlayedConcurrently
 	}
 	names := gameNamesOpt(ids, budget)
 	games := []M{}
@@ -449,7 +450,9 @@ func saveBotSettings(ctx context.Context, u *CurrentUser, in botSettingsIn) M {
 		}
 	}
 	res := M{"saved": true, "changed": true}
-	if e := try(func() { finalizeOps(brow.Int("id"), ops) }); e != nil {
+	if e := safely(func() { finalizeOps(brow.Int("id"), ops) }); e != nil {
+		// ASF has the change; pending_ops is still there, so the scheduler finishes the rest
+		slog.Error("finishing saved settings failed", "bot_id", brow.Int("id"), "error", e)
 		res["message"] = "已保存到 ASF；部分本地状态会在下一轮自动同步。"
 	}
 	keys := make([]string, 0, len(changes))
@@ -461,7 +464,7 @@ func saveBotSettings(ctx context.Context, u *CurrentUser, in botSettingsIn) M {
 		Detail: M{"fields": keys, "removed": ops.Remove, "stopped": ops.StopTaskIDs}})
 	invalidateFarming(in.ConnectionID)
 
-	if e := try(func() {
+	if e := safely(func() {
 		raw2, ok := client.GetBots([]string{in.Bot})[in.Bot]
 		if !ok {
 			panic(notFound("Bot"))

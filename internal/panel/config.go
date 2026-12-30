@@ -16,6 +16,7 @@ type Settings struct {
 	CookieSecure          bool
 	PublicOrigin          string
 	TrustProxyHeaders     bool
+	TrustedProxyHops      int
 	SessionIdleMinutes    int
 	SessionAbsoluteHours  int
 	AllowedPorts          [][2]int
@@ -27,9 +28,10 @@ type Settings struct {
 	MaxConnectionsPerUser int
 	AllowUserConnections  bool
 	SchedulerInterval     int
-	SchedulerReassert     int
 	SteamNameLookup       bool
 	DemoSteamID           string
+	AuditRetentionDays    int
+	TaskRetentionDays     int
 	LogLevel              string
 }
 
@@ -80,8 +82,11 @@ func loadSettings() (*Settings, error) {
 		switch strings.ToLower(v) {
 		case "1", "true", "yes", "on":
 			return true
+		case "0", "false", "no", "off":
+			return false
 		}
-		return false
+		errs = append(errs, fmt.Sprintf("%s must be true or false", name))
+		return def
 	}
 	intEnv := func(name string, def, lo, hi int) int {
 		v := env(name, "")
@@ -102,6 +107,7 @@ func loadSettings() (*Settings, error) {
 		CookieSecure:          boolEnv("COOKIE_SECURE", true),
 		PublicOrigin:          strings.TrimRight(env("PUBLIC_ORIGIN", ""), "/"),
 		TrustProxyHeaders:     boolEnv("TRUST_PROXY_HEADERS", false),
+		TrustedProxyHops:      intEnv("TRUSTED_PROXY_HOPS", 1, 1, 10),
 		SessionIdleMinutes:    intEnv("SESSION_IDLE_MINUTES", 720, 5, 60*24*7),
 		SessionAbsoluteHours:  intEnv("SESSION_ABSOLUTE_HOURS", 24*7, 1, 24*90),
 		RequireHTTPS:          boolEnv("ASF_REQUIRE_HTTPS", true),
@@ -110,10 +116,11 @@ func loadSettings() (*Settings, error) {
 		MaxConnectionsPerUser: intEnv("ASF_MAX_CONNECTIONS_PER_USER", 5, 1, 50),
 		AllowUserConnections:  boolEnv("ALLOW_USER_CONNECTIONS", false),
 		SchedulerInterval:     intEnv("SCHEDULER_INTERVAL_SECONDS", 30, 10, 300),
-		SchedulerReassert:     intEnv("SCHEDULER_REASSERT_SECONDS", 300, 60, 3600),
 		SteamNameLookup:       boolEnv("STEAM_NAME_LOOKUP", true),
 		DemoSteamID:           env("DEMO_STEAM_ID", ""),
-		LogLevel:              env("LOG_LEVEL", "INFO"),
+		AuditRetentionDays:    intEnv("AUDIT_RETENTION_DAYS", 180, 0, 3650),
+		TaskRetentionDays:     intEnv("TASK_RETENTION_DAYS", 180, 0, 3650),
+		LogLevel:              strings.ToUpper(env("LOG_LEVEL", "INFO")),
 		DeniedPorts:           map[int]bool{},
 	}
 	for _, part := range strings.Split(env("ASF_ALLOWED_PORTS", "80,443,1024-65535"), ",") {
@@ -134,9 +141,16 @@ func loadSettings() (*Settings, error) {
 		s.AllowedPorts = append(s.AllowedPorts, [2]int{lo, hi})
 	}
 	for _, p := range strings.Split(env("ASF_DENIED_PORTS", defaultDeniedPorts), ",") {
-		if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil {
-			s.DeniedPorts[n] = true
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
 		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			errs = append(errs, "invalid port in ASF_DENIED_PORTS: "+p)
+			continue
+		}
+		s.DeniedPorts[n] = true
 	}
 	for _, c := range strings.Split(env("ASF_ALLOW_PRIVATE_CIDRS", ""), ",") {
 		c = strings.TrimSpace(c)
@@ -152,6 +166,11 @@ func loadSettings() (*Settings, error) {
 	}
 	if s.DemoSteamID != "" && !steamID64Re.MatchString(s.DemoSteamID) {
 		errs = append(errs, "DEMO_STEAM_ID must be a 17-digit SteamID64 like 7656119xxxxxxxxxx")
+	}
+	switch s.LogLevel {
+	case "DEBUG", "INFO", "WARN", "WARNING", "ERROR":
+	default:
+		errs = append(errs, "LOG_LEVEL must be DEBUG, INFO, WARN or ERROR")
 	}
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("%s", strings.Join(errs, "; "))

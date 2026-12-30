@@ -79,6 +79,8 @@ Switch the language at the bottom of the sidebar or in Settings.
 | Logs | `docker compose logs -f` |
 | Restart | `docker compose restart` |
 | New invite code (1 use, 72 h, quota 1) | `docker compose exec asf-panel /asf-panel create-invite 1 72 1` |
+| Forgot a password (reset, sign out everywhere) | `docker compose exec asf-panel /asf-panel reset-password NAME` |
+| Delete a user with their connections and tasks | `docker compose exec asf-panel /asf-panel delete-user NAME` |
 | Back up the database | `docker compose stop && docker compose cp asf-panel:/data ./backup && docker compose start` |
 
 ## FAQ
@@ -116,6 +118,19 @@ Add to `.env`:
 | `STEAM_NAME_LOOKUP` | `true` | Load game names and covers from Steam |
 | `LOG_LEVEL` | `INFO` | Log level |
 | `DEMO_STEAM_ID` | empty | A Steam account (SteamID64) shown on the sign-in page and Overview; its idle status is read from the public profile every 2 minutes |
+| `TRUSTED_PROXY_HOPS` | `1` | How many reverse proxies sit in front of the panel. Just Caddy is 1; a CDN in front of it makes 2. A wrong number means wrong visitor IPs |
+| `AUDIT_RETENTION_DAYS` | `180` | Days to keep activity records, `0` keeps them forever |
+| `TASK_RETENTION_DAYS` | `180` | Days to keep finished tasks, `0` keeps them forever |
+| `SCHEDULER_INTERVAL_SECONDS` | `30` | How often bots are checked (10–300 seconds) |
+| `ASF_TIMEOUT_SECONDS` | `8` | How long to wait for ASF (2–30 seconds) |
+| `ASF_MAX_CONNECTIONS_PER_USER` | `5` | ASF connections per user |
+| `ASF_REQUIRE_HTTPS` | `true` | Public ASF addresses must use https |
+| `ASF_ALLOW_PRIVATE_CIDRS` | empty | Private networks regular users may connect to, such as `10.1.0.0/16`, comma separated |
+| `ASF_ALLOWED_PORTS` | `80,443,1024-65535` | Ports an ASF address may use |
+| `ASF_DENIED_PORTS` | common database ports | Ports an ASF address may not use |
+| `ASF_MAX_RESPONSE_BYTES` | `4194304` | Size limit of one ASF response in bytes |
+
+The panel won't start with an invalid value such as `ture`; `docker compose logs` names the setting.
 
 ## Good to know
 
@@ -126,6 +141,9 @@ Add to `.env`:
 - "Stop farming" is undone when ASF restarts.
 - Skip lists are per bot.
 - The panel server holds your ASF password, so look after the server and `.env`.
+- Farming paused for playtime tasks resumes once all tasks on that bot have ended, unless you started or stopped farming yourself in between.
+- About 5 minutes after a bot disappears from ASF (30 if ASF returns no bots at all), the panel unassigns it and stops its tasks.
+- When changing an ASF address, tick "Same ASF, only the address changed" if that is the case. Otherwise bots are unassigned and tasks stop.
 
 ## Without Docker
 

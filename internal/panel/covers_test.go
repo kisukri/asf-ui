@@ -10,7 +10,7 @@ import (
 func TestCoverCache(t *testing.T) {
 	setupEnv(t)
 	cfg.SteamNameLookup = true
-	fetchNameFn = func(int64) string { return "Some Game" }
+	fetchNameFn = func(int64, string) (string, error) { return "Some Game", nil }
 	calls := 0
 	var result error
 	old := fetchCoverFn
